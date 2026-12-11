@@ -1,7 +1,7 @@
 'use strict';
 /* Mon Budget — appli de suivi de budget, 100 % locale (IndexedDB). */
 
-const APP_VERSION = '1.2.0';
+const APP_VERSION = '1.3.0';
 const DATA_VERSION = 1;
 
 /* ============================== Utilitaires ============================== */
@@ -382,6 +382,25 @@ function restoreData(data, onDone) {
   if (!S.transactions.length && !S.snapshots.length) return apply();
   confirmSheet('Remplacer tes données ?', `Ces données contiennent ${data.transactions.length} opérations${data.trips ? ', ' + data.trips.length + ' voyage(s)' : ''}. Ce qui est actuellement dans l'appli sera remplacé.`, 'Remplacer', apply, false);
 }
+async function encodeExportCode() {
+  if (typeof CompressionStream === 'undefined') throw new Error('Non disponible sur ce navigateur : utilise « Exporter une sauvegarde ».');
+  const json = JSON.stringify({ app: 'mon-budget', exportedAt: new Date().toISOString(), ...S });
+  const stream = new Blob([json]).stream().pipeThrough(new CompressionStream('deflate-raw'));
+  const bytes = new Uint8Array(await new Response(stream).arrayBuffer());
+  let bin = ''; for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return 'MB1:' + btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+async function shareCode() {
+  try {
+    const code = await encodeExportCode();
+    S.settings.lastBackup = todayISO(); await save();
+    const text = 'Mes données Mon Budget du ' + shortDate(todayISO()) + ' :\n' + code;
+    if (navigator.share && /iPhone|iPad|Android/i.test(navigator.userAgent)) { await navigator.share({ text }).catch(() => {}); return; }
+    await navigator.clipboard.writeText(code); toast('Code copié ✓ Colle-le dans ton message à Claude');
+  } catch (err) {
+    try { const code = await encodeExportCode(); await navigator.clipboard.writeText(code); toast('Code copié ✓'); } catch (e) { toast(err.message || 'Impossible de créer le code'); }
+  }
+}
 async function pasteImport() {
   let text = '';
   try { if (navigator.clipboard && navigator.clipboard.readText) text = await navigator.clipboard.readText(); } catch (e) { text = ''; }
@@ -688,10 +707,13 @@ function openTxSheet(tx, preset = {}) {
         if (!st.categoryId) { toast('Choisis une catégorie'); return; }
         if (!st.date) { toast('Indique une date'); return; }
         const data = { amount: round2(amount), categoryId: st.categoryId, label: st.label.trim(), date: st.date, note: st.note.trim(), tripId: st.type === 'expense' ? st.tripId || undefined : undefined };
-        if (editing) Object.assign(tx, data); else S.transactions.push({ id: uid(), source: 'manual', ...data });
+        const prevTrip = editing ? tx.tripId : undefined;
+        let saved = tx;
+        if (editing) Object.assign(tx, data); else { saved = { id: uid(), source: 'manual', ...data }; S.transactions.push(saved); }
+        syncTripItem(saved, prevTrip, !editing);
         await save(); closeSheet(); render(); toast(editing ? 'Modifié' : 'Ajouté ✓');
       }));
-      if (editing) $('[data-a=del]', sh).onclick = () => confirmSheet('Supprimer ?', 'Cette opération sera supprimée définitivement.', 'Supprimer', async () => { S.transactions = S.transactions.filter((t) => t !== tx); await save(); render(); toast('Supprimé'); });
+      if (editing) $('[data-a=del]', sh).onclick = () => confirmSheet('Supprimer ?', 'Cette opération sera supprimée définitivement.', 'Supprimer', async () => { S.transactions = S.transactions.filter((t) => t !== tx); for (const tr of S.trips) if (tr.items) tr.items = tr.items.filter((i) => i.txId !== tx.id); await save(); render(); toast('Supprimé'); });
       if (!editing) setTimeout(() => amountEl.focus(), 250);
     });
   };
@@ -718,6 +740,7 @@ ROUTES.home = () => {
   const needBackup = S.transactions.length > 5 && (!S.settings.lastBackup || (Date.now() - new Date(S.settings.lastBackup).getTime()) > 30 * 86400000);
   const day = new Date().getDate(); const dim = daysInMonth(cm);
   const tripsReserved = round2(sum(S.trips, (tr) => tripStats(tr).reserved));
+  const deadlines = upcomingDeadlines(14);
   const tripsDue = round2(sum(S.trips, (tr) => { const x = tripStats(tr); return x.reserved + x.toBook; }));
 
   view().innerHTML = `
@@ -734,6 +757,7 @@ ROUTES.home = () => {
         <div class="stat"><div class="label">Épargné</div><div class="value">${eur0(t.tr)}</div></div>
       </div>
     </div>
+    ${deadlines.map((x) => `<div class="banner" data-trip-link="${x.tr.id}" style="cursor:pointer"><span>⏰</span><span style="flex:1"><b>${esc(x.i.label)}</b> (${esc(x.tr.name)}) : date limite ${x.d === 0 ? "aujourd'hui" : 'dans ' + x.d + ' jour' + (x.d > 1 ? 's' : '')}</span><span class="chev">›</span></div>`).join('')}
     ${tripsDue > 0 ? `<a class="card" href="#/trips" style="display:block;color:inherit"><h2><span>🧳 Voyages : reste à payer</span><span class="chev">›</span></h2><div class="hero small">${eur0(tripsDue)}</div><div class="muted small">${eur0(tripsReserved)} déjà réservés, ${eur0(tripsDue - tripsReserved)} pas encore réservés. Garde cette somme de côté.</div></a>` : ''}
     ${top.length ? `<div class="card"><h2><span>Où part ton argent ce mois-ci</span><a href="#/recap">Tout ›</a></h2>
       ${top.map((c) => `<div class="cbar" data-cat-link="${c.id}"><div class="top"><span class="name">${cat(c.id).icon} ${esc(cat(c.id).name)}</span><span class="num">${eur(c.v)}</span></div><div class="bar"><span style="width:${(c.v / topMax) * 100}%"></span></div></div>`).join('')}
@@ -750,6 +774,7 @@ ROUTES.home = () => {
   bindTxRows();
   $$('[data-cat-link]').forEach((el) => (el.onclick = () => { UI.month = cm; UI.catFilter = el.dataset.catLink; location.hash = '#/ops'; }));
   const b = $('#bkp'); if (b) b.onclick = exportJSON;
+  $$('[data-trip-link]').forEach((el) => (el.onclick = () => (location.hash = '#/trip/' + el.dataset.tripLink)));
 };
 
 function insightHTML(i) {
@@ -852,6 +877,43 @@ ROUTES.more = () => {
 };
 
 /* ---------- Voyages ---------- */
+function guessTripCat(label) {
+  const n = normalize(label);
+  if (/VOL\b|AVION|FLIGHT|AIR ?FRANCE|EASYJET|RYANAIR|SCOOT|TRANSAVIA/.test(n)) return 'vol';
+  if (/HOTEL|AIRBNB|BOOKING|RESORT|HOSTEL|AUBERGE|VILLA|LOGEMENT|NUIT/.test(n)) return 'hebergement';
+  if (/TAXI|UBER|GRAB|BOLT|BUS\b|METRO|TRAIN|BATEAU|FERRY|SCOOTER|VOITURE|ESSENCE|PARKING|TRANSPORT|NAVETTE/.test(n)) return 'transport';
+  if (/RESTO|REPAS|RESTAURANT|FOOD|BOISSON|BAR\b|CAFE|DINER|DEJEUNER|PETIT DEJ|SNACK/.test(n)) return 'repas';
+  if (/VISA|TAXE|ASSURANCE|SIM\b|ESIM|CHANGE/.test(n)) return 'autre';
+  return 'activite';
+}
+/** Une dépense rattachée à un voyage apparaît aussi comme poste « payé » de ce voyage. */
+function syncTripItem(tx, prevTripId, isNew) {
+  for (const tr of S.trips) if (tr.items && tr.id !== tx.tripId) tr.items = tr.items.filter((i) => i.txId !== tx.id);
+  if (!tx.tripId) return;
+  const tr = S.trips.find((t) => t.id === tx.tripId); if (!tr) return;
+  tr.items = tr.items || [];
+  const it = tr.items.find((i) => i.txId === tx.id);
+  if (it) { it.amount = tx.amount; it.label = tx.label || it.label; it.status = 'paye'; return; }
+  if (!isNew && prevTripId === tx.tripId) return; // ancienne dépense déjà comptée dans le budget du voyage
+  tr.items.push({ id: uid(), cat: guessTripCat(tx.label), label: tx.label || 'Dépense', amount: tx.amount, note: 'Payé le ' + shortDate(tx.date), status: 'paye', txId: tx.id });
+}
+function daysUntil(iso) { return Math.round((new Date(iso + 'T12:00:00') - new Date(todayISO() + 'T12:00:00')) / 86400000); }
+function tripWhen(tr) {
+  if (!tr.start) return 'Dates à définir';
+  const d = daysUntil(tr.start); const range = shortDate(tr.start) + (tr.end ? ' → ' + shortDate(tr.end) : '');
+  if (d > 0) return range + ' · <b>J-' + d + '</b>';
+  if (tr.end && daysUntil(tr.end) >= 0) return range + ' · <b>En cours</b>';
+  return range + ' · Terminé';
+}
+function upcomingDeadlines(days = 21) {
+  const out = [];
+  for (const tr of S.trips) for (const i of tr.items || []) {
+    if (!i.deadline || itemStatus(i) === 'paye') continue;
+    const d = daysUntil(i.deadline);
+    if (d >= 0 && d <= days) out.push({ tr, i, d });
+  }
+  return out.sort((a, b) => a.d - b.d);
+}
 const ITEM_STATUS = {
   paye: { icon: '✅', label: 'Payé' },
   reserve: { icon: '🟡', label: 'Réservé, à payer' },
@@ -861,7 +923,7 @@ const itemStatus = (i) => (ITEM_STATUS[i.status] ? i.status : 'prevu');
 function tripStats(trip) {
   const items = trip.items || [];
   const planned = round2(sum(items, (i) => i.amount));
-  const paid = round2(sum(S.transactions.filter((t) => t.tripId === trip.id), (t) => t.amount));
+  const paid = round2(sum(items.filter((i) => itemStatus(i) === 'paye'), (i) => i.amount));
   const reserved = round2(sum(items.filter((i) => itemStatus(i) === 'reserve'), (i) => i.amount));
   const toBook = round2(sum(items.filter((i) => itemStatus(i) === 'prevu'), (i) => i.amount));
   const itemsPaid = round2(sum(items.filter((i) => itemStatus(i) === 'paye'), (i) => i.amount));
@@ -881,7 +943,7 @@ ROUTES.trips = () => {
   view().innerHTML = trips.length ? trips.map((tr) => {
     const s = tripStats(tr);
     return `<a class="card" href="#/trip/${tr.id}" style="display:block;color:inherit"><h2><span style="color:var(--text);font-size:17px">✈️ ${esc(tr.name)}</span><span class="chev">›</span></h2>
-      <div class="muted small">${tr.start ? shortDate(tr.start) + (tr.end ? ' → ' + shortDate(tr.end) : '') : 'Dates à définir'}</div>
+      <div class="muted small">${tripWhen(tr)}</div>
       <div class="stats"><div class="stat"><div class="label">Budget</div><div class="value">${eur0(s.planned)}</div></div><div class="stat"><div class="label">Payé</div><div class="value">${eur0(s.paid)}</div></div><div class="stat"><div class="label">Reste</div><div class="value">${eur0(s.remaining)}</div></div></div>
       ${tripProgress(s)}</a>`;
   }).join('') : `<div class="empty"><div class="big">🧳</div><p>Crée un voyage pour budgétiser tes vols, hôtels et activités, puis rattache tes paiements à ce voyage.</p></div>`;
@@ -911,54 +973,69 @@ ROUTES.trip = (id) => {
   $('#topRight').innerHTML = '<button class="btn small" id="editTrip">Modifier</button>';
   $('#editTrip').onclick = () => editTripSheet(trip);
   const s = tripStats(trip);
-  const pays = S.transactions.filter((t) => t.tripId === trip.id).sort((a, b) => b.date.localeCompare(a.date));
   const groups = TRIP_CATS.map((c) => ({ c, items: (trip.items || []).filter((i) => (i.cat || 'autre') === c.id) })).filter((g) => g.items.length);
-  const gap = round2(s.itemsPaid - s.paid);
+  const dl = upcomingDeadlines(60).filter((x) => x.tr === trip);
+  const nDays = trip.start && trip.end ? daysUntil(trip.end) - daysUntil(trip.start) + 1 : 0;
   view().innerHTML = `
-    <div class="card"><div class="muted small">${trip.start ? shortDate(trip.start) + (trip.end ? ' → ' + shortDate(trip.end) : '') : 'Dates à définir'}</div>
+    <div class="card"><div class="muted small">${tripWhen(trip)}</div>
       <div class="hero small" style="margin-top:6px">${eur0(s.planned)} <span class="muted small" style="font-weight:500">de budget total</span></div>
       <div class="stats"><div class="stat"><div class="label">✅ Payé</div><div class="value">${eur0(s.paid)}</div></div><div class="stat"><div class="label">🟡 Réservé, à payer</div><div class="value">${eur0(s.reserved)}</div></div><div class="stat"><div class="label">⚪ À réserver</div><div class="value">${eur0(s.toBook)}</div></div></div>
       ${tripProgress(s)}
-      ${s.paid > s.planned && s.planned ? `<p class="small neg" style="margin:8px 0 0">⚠️ Dépassement de ${eur0(s.paid - s.planned)} par rapport au budget.</p>` : ''}
-      ${Math.abs(gap) >= 1 ? `<p class="small muted" style="margin:8px 0 0">ℹ️ Les postes marqués payés font ${eur0(s.itemsPaid)}, les paiements rattachés ${eur0(s.paid)}. ${gap > 0 ? 'Un paiement n’est peut-être pas encore rattaché à ce voyage.' : 'Un poste payé n’est peut-être pas encore coché.'}</p>` : ''}
-      <div class="btn-row"><button class="btn small" id="addItem">+ Poste de budget</button><button class="btn small primary" id="addPay">+ Paiement</button></div></div>
-    <div class="section-title">Budget par poste</div>
+      ${nDays > 0 ? `<p class="small muted" style="margin:8px 0 0">${nDays} jour${nDays > 1 ? 's' : ''} · ${eur0(s.planned / nDays)} par jour en moyenne</p>` : ''}
+      <div class="btn-row"><button class="btn small" id="addItem">+ À prévoir</button><button class="btn small primary" id="addSpent">+ Dépense payée</button></div></div>
+    ${dl.length ? `<div class="banner"><span>⏰</span><span style="flex:1">${dl.map((x) => `<b>${esc(x.i.label)}</b> : date limite ${x.d === 0 ? "aujourd'hui" : 'dans ' + x.d + ' j'} (${shortDate(x.i.deadline)})`).join('<br>')}</span></div>` : ''}
     ${groups.length ? groups.map((g) => `<div class="card" style="padding:8px 16px"><h2 style="margin:6px 0"><span>${g.c.icon} ${g.c.name}</span><span class="num">${eur(sum(g.items, (i) => i.amount))}</span></h2><ul class="list">
-      ${g.items.map((i) => { const st = ITEM_STATUS[itemStatus(i)]; return `<li class="row" data-item="${i.id}"><span class="emoji" title="${st.label}" aria-label="${st.label}">${st.icon}</span><span class="main"><div class="t1">${esc(i.label)}</div><div class="t2">${st.label}${i.note ? ' · ' + esc(i.note) : ''}</div></span><span class="amt">${eur(i.amount)}</span></li>`; }).join('')}</ul></div>`).join('') : '<div class="card"><p class="muted" style="margin:0">Ajoute les postes prévus (vols, hôtels, activités…) pour connaître le coût total.</p></div>'}
-    <div class="section-title">Paiements rattachés (${pays.length})</div>
-    <div class="card" style="padding:4px 16px">${pays.length ? `<ul class="list">${pays.map(txRow).join('')}</ul>` : '<p class="muted">Quand tu ajoutes une dépense, choisis ce voyage dans le champ « Voyage ». Elle est déduite de ton compte comme une dépense normale et comptée ici.</p>'}</div>`;
-  bindTxRows();
-  $('#addPay').onclick = () => openTxSheet(null, { type: 'expense', categoryId: 'voyages', tripId: trip.id });
+      ${g.items.map((i) => { const st = ITEM_STATUS[itemStatus(i)]; const sub = [st.label, i.deadline && itemStatus(i) !== 'paye' ? '⏰ ' + shortDate(i.deadline) : '', i.note ? esc(i.note) : ''].filter(Boolean).join(' · '); return `<li class="row" data-item="${i.id}"><span class="emoji" title="${st.label}" aria-label="${st.label}">${st.icon}</span><span class="main"><div class="t1">${esc(i.label)}</div><div class="t2">${sub}</div></span><span class="amt">${eur(i.amount)}</span></li>`; }).join('')}</ul></div>`).join('') : '<div class="card"><p class="muted" style="margin:0">Ajoute ce que tu prévois (vols, hôtels, activités…) avec leur statut : prévu, réservé ou payé. Le total te donne le coût du voyage.</p></div>'}
+    <p class="muted small">Quand tu passes un poste en « Payé », il peut aussi être ajouté à tes dépenses du mois. Une dépense saisie avec le bouton + et ce voyage choisi apparaît ici toute seule.</p>`;
   $('#addItem').onclick = () => itemSheet(trip);
+  $('#addSpent').onclick = () => itemSheet(trip, null, 'paye');
   $$('[data-item]').forEach((el) => (el.onclick = () => itemSheet(trip, trip.items.find((i) => i.id === el.dataset.item))));
 };
-function itemSheet(trip, item) {
+function itemSheet(trip, item, presetStatus) {
   const ed = !!item;
-  let status = item ? itemStatus(item) : 'prevu';
-  const wasPaid = status === 'paye';
-  openSheet(`<div class="sheet-head"><button data-a="x">Annuler</button><h3>${ed ? 'Modifier le poste' : 'Nouveau poste'}</h3><span style="width:50px"></span></div>
-    <div class="seg" id="iStatus">${Object.entries(ITEM_STATUS).reverse().map(([k, v]) => `<button data-st="${k}" class="${k === status ? 'on' : ''}">${v.icon} ${k === 'prevu' ? 'Prévu' : k === 'reserve' ? 'Réservé' : 'Payé'}</button>`).join('')}</div>
-    <label class="field"><span>Poste</span><select class="input" id="iCat">${TRIP_CATS.map((c) => `<option value="${c.id}" ${item && item.cat === c.id ? 'selected' : ''}>${c.icon} ${c.name}</option>`).join('')}</select></label>
-    <label class="field"><span>Description</span><input class="input" id="iLabel" value="${esc(item ? item.label : '')}" placeholder="Ex. Vol Paris → Tokyo"></label>
-    <label class="field"><span>Montant (€)</span><input class="input" id="iAmt" inputmode="decimal" value="${item ? String(item.amount).replace('.', ',') : ''}"></label>
-    <label class="field"><span>Note</span><input class="input" id="iNote" value="${esc(item ? item.note || '' : '')}" placeholder="Remboursable jusqu'au…, à payer sur place…"></label>
-    <label class="field" id="iTxWrap" style="display:${status === 'paye' && !wasPaid ? 'flex' : 'none'};gap:10px;align-items:center"><input type="checkbox" id="iTx" checked> <span style="margin:0">Ajouter aussi la dépense à mes opérations (date d'aujourd'hui)</span></label>
+  let status = item ? itemStatus(item) : presetStatus || 'prevu';
+  const linked = item && item.txId ? S.transactions.find((t) => t.id === item.txId) : null;
+  const showDeduct = () => status === 'paye' && !linked;
+  openSheet(`<div class="sheet-head"><button data-a="x">Annuler</button><h3>${ed ? 'Modifier' : presetStatus === 'paye' ? 'Dépense payée' : 'À prévoir'}</h3><span style="width:50px"></span></div>
+    <div class="seg" id="iStatus">${['prevu', 'reserve', 'paye'].map((k) => `<button data-st="${k}" class="${k === status ? 'on' : ''}">${ITEM_STATUS[k].icon} ${k === 'prevu' ? 'Prévu' : k === 'reserve' ? 'Réservé' : 'Payé'}</button>`).join('')}</div>
+    <label class="field"><span>Description</span><input class="input" id="iLabel" value="${esc(item ? item.label : '')}" placeholder="Ex. Vol Paris → Tokyo, taxi, resto…"></label>
+    <div class="inline-fields">
+      <label class="field"><span>Montant (€)</span><input class="input" id="iAmt" inputmode="decimal" value="${item ? String(item.amount).replace('.', ',') : ''}"></label>
+      <label class="field"><span>Poste</span><select class="input" id="iCat">${TRIP_CATS.map((c) => `<option value="${c.id}" ${item && item.cat === c.id ? 'selected' : ''}>${c.icon} ${c.name}</option>`).join('')}</select></label>
+    </div>
+    <label class="field" id="iDlWrap" style="display:${status === 'paye' ? 'none' : 'block'}"><span>Date limite (annulation gratuite ou paiement)</span><input class="input" type="date" id="iDl" value="${item && item.deadline ? item.deadline : ''}"></label>
+    <label class="field"><span>Note</span><input class="input" id="iNote" value="${esc(item ? item.note || '' : '')}" placeholder="Remboursable, à payer sur place…"></label>
+    <label class="field" id="iTxWrap" style="display:${showDeduct() ? 'flex' : 'none'};gap:10px;align-items:center"><input type="checkbox" id="iTx" ${ed ? '' : 'checked'}> <span style="margin:0">Ajouter aussi à mes dépenses du mois (date d'aujourd'hui)</span></label>
+    ${linked ? `<p class="small muted">💳 Compté dans tes dépenses du ${shortDate(linked.date)}. Les modifications de montant s'y appliquent aussi.</p>` : ''}
     <button class="btn primary block" data-a="ok">${ed ? 'Enregistrer' : 'Ajouter'}</button>
     ${ed ? '<button class="btn danger block" data-a="del" style="margin-top:8px">Supprimer</button>' : ''}`, (sh) => {
-    $$('[data-st]', sh).forEach((b) => (b.onclick = () => { status = b.dataset.st; $$('[data-st]', sh).forEach((x) => x.classList.toggle('on', x === b)); $('#iTxWrap', sh).style.display = status === 'paye' && !wasPaid ? 'flex' : 'none'; }));
+    if (!ed && !trip.items.length) setTimeout(() => $('#iLabel', sh).focus(), 250);
+    $$('[data-st]', sh).forEach((b) => (b.onclick = () => {
+      status = b.dataset.st; $$('[data-st]', sh).forEach((x) => x.classList.toggle('on', x === b));
+      $('#iTxWrap', sh).style.display = showDeduct() ? 'flex' : 'none';
+      $('#iDlWrap', sh).style.display = status === 'paye' ? 'none' : 'block';
+      if (status === 'paye' && !linked && !ed) $('#iTx', sh).checked = true;
+    }));
+    $('#iLabel', sh).addEventListener('change', () => { if (!ed) $('#iCat', sh).value = guessTripCat($('#iLabel', sh).value); });
     $('[data-a=x]', sh).onclick = closeSheet;
     $('[data-a=ok]', sh).onclick = async () => {
       const amount = parseAmount($('#iAmt', sh).value); const label = $('#iLabel', sh).value.trim();
       if (!label) return toast('Ajoute une description'); if (amount == null) return toast('Indique un montant');
-      const data = { cat: $('#iCat', sh).value, label, amount: round2(amount), note: $('#iNote', sh).value.trim(), status };
+      const data = { cat: $('#iCat', sh).value, label, amount: round2(amount), note: $('#iNote', sh).value.trim(), status, deadline: status === 'paye' ? null : $('#iDl', sh).value || null };
       if (ed) Object.assign(item, data); else { item = { id: uid(), ...data }; (trip.items = trip.items || []).push(item); }
-      if (status === 'paye' && !wasPaid && $('#iTx', sh).checked) {
-        const tx = { id: uid(), date: todayISO(), amount: data.amount, categoryId: 'voyages', label: label, note: '', source: 'manual', tripId: trip.id };
-        S.transactions.push(tx); item.txId = tx.id;
+      let added = false;
+      if (linked) { linked.amount = data.amount; linked.label = label; }
+      else if (status === 'paye' && $('#iTx', sh).checked) {
+        const tx = { id: uid(), date: todayISO(), amount: data.amount, categoryId: 'voyages', label, note: '', source: 'manual', tripId: trip.id };
+        S.transactions.push(tx); item.txId = tx.id; added = true;
       }
-      await save(); closeSheet(); render(); toast(status === 'paye' && !wasPaid && $('#iTx', sh) && $('#iTx', sh).checked ? 'Poste payé, dépense ajoutée ✓' : 'Enregistré');
+      await save(); closeSheet(); render(); toast(added ? 'Enregistré et ajouté à tes dépenses ✓' : 'Enregistré');
     };
-    if (ed) $('[data-a=del]', sh).onclick = async () => { trip.items = trip.items.filter((i) => i !== item); await save(); closeSheet(); render(); };
+    if (ed) $('[data-a=del]', sh).onclick = () => {
+      const go = async (withTx) => { trip.items = trip.items.filter((i) => i !== item); if (withTx && linked) S.transactions = S.transactions.filter((t) => t !== linked); await save(); render(); toast('Supprimé'); };
+      if (linked) confirmSheet('Supprimer ce poste ?', `Il est aussi compté dans tes dépenses du ${shortDate(linked.date)}. Cette dépense sera supprimée aussi.`, 'Supprimer', () => go(true));
+      else { closeSheet(); go(false); }
+    };
   });
 }
 
@@ -1059,9 +1136,9 @@ ROUTES.insights = () => {
     <div class="card">${ins.length ? ins.map(insightHTML).join('') : '<p class="muted">Ajoute quelques semaines d’opérations pour obtenir des analyses.</p>'}</div>
     <p class="muted small">Ces conseils sont calculés automatiquement à partir de tes données, directement sur ton téléphone. Les montants « jusqu'à » sont des ordres de grandeur, pas des promesses. Ce ne sont pas des conseils en investissement personnalisés.</p>
     <div class="card"><h2><span>🤖 Analyse approfondie avec Claude</span></h2>
-      <p class="small" style="margin-top:0">Exporte tes données et envoie le fichier à Claude dans ton projet « Banque » pour une analyse détaillée.</p>
-      <button class="btn primary block" id="expAI">Exporter mes données</button></div>`;
-  $('#expAI').onclick = exportJSON;
+      <p class="small" style="margin-top:0">Touche le bouton, puis colle le code dans ton message à Claude, dans ton projet « Banque ».</p>
+      <button class="btn primary block" id="expAI">📤 Partager mes données avec Claude</button></div>`;
+  $('#expAI').onclick = shareCode;
 };
 
 /* ---------- Import CSV ---------- */
@@ -1208,8 +1285,9 @@ ROUTES.settings = () => {
   view().innerHTML = `
     <div class="card"><h2><span>💾 Sauvegarde</span></h2>
       <p class="small" style="margin-top:0">Tes données sont stockées uniquement sur ce téléphone. Si tu supprimes l'appli ou changes de téléphone, elles sont perdues sans sauvegarde.${S.settings.lastBackup ? ' Dernière sauvegarde : <b>' + shortDate(S.settings.lastBackup) + '</b>.' : ''}</p>
-      <button class="btn primary block" id="bJson">Exporter une sauvegarde (.json)</button>
-      <p class="muted small">C'est aussi ce fichier qu'il faut envoyer à Claude pour une analyse détaillée.</p>
+      <button class="btn primary block" id="bShare">📤 Partager mes données (code)</button>
+      <p class="muted small">Crée un code à envoyer à Claude pour une analyse, ou à coller dans l'appli sur un autre appareil.</p>
+      <button class="btn block" id="bJson">Exporter une sauvegarde (.json)</button>
       <label class="btn block" style="margin-top:8px">Restaurer une sauvegarde<input type="file" id="restore" accept=".json,application/json" hidden></label>
       <button class="btn block" id="pasteCode2" style="margin-top:8px">📋 Coller un code de données</button>
     </div>
@@ -1222,6 +1300,7 @@ ROUTES.settings = () => {
       <button class="btn block" id="persist" style="margin-top:8px">Protéger le stockage</button>
       <button class="btn danger block" id="wipe" style="margin-top:8px">Effacer toutes les données</button></div>`;
   $('#bJson').onclick = exportJSON;
+  $('#bShare').onclick = shareCode;
   $('#bCsv').onclick = exportCSV;
   $('#pasteCode2').onclick = pasteImport;
   $('#persist').onclick = async () => { if (navigator.storage && navigator.storage.persist) { const ok = await navigator.storage.persist(); toast(ok ? 'Stockage protégé ✓' : 'Ajoute l’appli à l’écran d’accueil pour protéger le stockage'); } else toast('Non disponible sur ce navigateur'); };
