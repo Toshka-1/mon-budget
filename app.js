@@ -1,7 +1,7 @@
 'use strict';
 /* Mon Budget — appli de suivi de budget, 100 % locale (IndexedDB). */
 
-const APP_VERSION = '1.1.1';
+const APP_VERSION = '1.2.0';
 const DATA_VERSION = 1;
 
 /* ============================== Utilitaires ============================== */
@@ -356,10 +356,22 @@ async function decodeImportCode(code) {
   const bin = Uint8Array.from(atob(b64 + '='.repeat((4 - (b64.length % 4)) % 4)), (c) => c.charCodeAt(0));
   const stream = new Blob([bin]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
   const data = JSON.parse(await new Response(stream).text());
-  if (!data || !Array.isArray(data.transactions)) throw new Error('Code invalide');
+  if (!data || (!Array.isArray(data.transactions) && !Array.isArray(data.merge))) throw new Error('Code invalide');
   return data;
 }
 function restoreData(data, onDone) {
+  if (Array.isArray(data.merge)) {
+    const keys = data.merge.filter((k) => ['trips', 'assets', 'snapshots', 'recurring'].includes(k) && Array.isArray(data[k]));
+    const doMerge = async () => {
+      for (const k of keys) for (const it of data[k]) {
+        const idx = k === 'snapshots' ? S.snapshots.findIndex((x) => x.assetId === it.assetId && x.month === it.month) : S[k].findIndex((x) => x.id === it.id);
+        if (idx >= 0) S[k][idx] = it; else S[k].push(it);
+      }
+      await save(); toast('Mise à jour appliquée ✓'); history.replaceState(null, '', location.pathname + '#/home'); render(); if (onDone) onDone();
+    };
+    const what = keys.map((k) => ({ trips: 'tes voyages', assets: 'tes placements', snapshots: 'les valeurs de tes placements', recurring: 'tes opérations récurrentes' }[k])).join(', ');
+    return confirmSheet('Appliquer la mise à jour ?', `Ce code met à jour ${what}. Tes opérations ne sont pas modifiées.`, 'Mettre à jour', doMerge, false);
+  }
   const apply = async () => {
     delete data.app; delete data.exportedAt;
     S = migrate(data); applyRecurring(); await save();
@@ -705,6 +717,8 @@ ROUTES.home = () => {
   const recent = [...S.transactions].sort((a, b) => b.date.localeCompare(a.date) || 0).slice(0, 5);
   const needBackup = S.transactions.length > 5 && (!S.settings.lastBackup || (Date.now() - new Date(S.settings.lastBackup).getTime()) > 30 * 86400000);
   const day = new Date().getDate(); const dim = daysInMonth(cm);
+  const tripsReserved = round2(sum(S.trips, (tr) => tripStats(tr).reserved));
+  const tripsDue = round2(sum(S.trips, (tr) => { const x = tripStats(tr); return x.reserved + x.toBook; }));
 
   view().innerHTML = `
     ${needBackup ? `<div class="banner"><span>💾</span><span style="flex:1">Tes données ne sont que sur ce téléphone. Fais une sauvegarde de temps en temps.</span><button class="btn small" id="bkp">Sauvegarder</button></div>` : ''}
@@ -720,6 +734,7 @@ ROUTES.home = () => {
         <div class="stat"><div class="label">Épargné</div><div class="value">${eur0(t.tr)}</div></div>
       </div>
     </div>
+    ${tripsDue > 0 ? `<a class="card" href="#/trips" style="display:block;color:inherit"><h2><span>🧳 Voyages : reste à payer</span><span class="chev">›</span></h2><div class="hero small">${eur0(tripsDue)}</div><div class="muted small">${eur0(tripsReserved)} déjà réservés, ${eur0(tripsDue - tripsReserved)} pas encore réservés. Garde cette somme de côté.</div></a>` : ''}
     ${top.length ? `<div class="card"><h2><span>Où part ton argent ce mois-ci</span><a href="#/recap">Tout ›</a></h2>
       ${top.map((c) => `<div class="cbar" data-cat-link="${c.id}"><div class="top"><span class="name">${cat(c.id).icon} ${esc(cat(c.id).name)}</span><span class="num">${eur(c.v)}</span></div><div class="bar"><span style="width:${(c.v / topMax) * 100}%"></span></div></div>`).join('')}
     </div>` : ''}
@@ -837,10 +852,26 @@ ROUTES.more = () => {
 };
 
 /* ---------- Voyages ---------- */
+const ITEM_STATUS = {
+  paye: { icon: '✅', label: 'Payé' },
+  reserve: { icon: '🟡', label: 'Réservé, à payer' },
+  prevu: { icon: '⚪', label: 'Prévu, pas réservé' },
+};
+const itemStatus = (i) => (ITEM_STATUS[i.status] ? i.status : 'prevu');
 function tripStats(trip) {
-  const planned = round2(sum(trip.items || [], (i) => i.amount));
+  const items = trip.items || [];
+  const planned = round2(sum(items, (i) => i.amount));
   const paid = round2(sum(S.transactions.filter((t) => t.tripId === trip.id), (t) => t.amount));
-  return { planned, paid, remaining: round2(Math.max(0, planned - paid)) };
+  const reserved = round2(sum(items.filter((i) => itemStatus(i) === 'reserve'), (i) => i.amount));
+  const toBook = round2(sum(items.filter((i) => itemStatus(i) === 'prevu'), (i) => i.amount));
+  const itemsPaid = round2(sum(items.filter((i) => itemStatus(i) === 'paye'), (i) => i.amount));
+  return { planned, paid, reserved, toBook, itemsPaid, remaining: round2(Math.max(0, planned - paid)) };
+}
+function tripProgress(s) {
+  if (!s.planned) return '';
+  const p = Math.min(100, (s.paid / s.planned) * 100); const r = Math.min(100 - p, (s.reserved / s.planned) * 100);
+  return `<div class="progress split ${s.paid > s.planned ? 'over' : ''}"><span style="width:${p}%"></span><span class="res" style="width:${r}%"></span></div>
+    <div class="legend small" style="margin:6px 0 0"><span><i style="background:var(--series-1)"></i>Payé</span><span><i style="background:var(--series-4)"></i>Réservé, à payer</span><span><i style="background:var(--surface-2);border:1px solid var(--axis)"></i>Pas encore réservé</span></div>`;
 }
 ROUTES.trips = () => {
   setTitle('Voyages', '#/more');
@@ -848,11 +879,11 @@ ROUTES.trips = () => {
   $('#newTrip').onclick = () => editTripSheet();
   const trips = [...S.trips].sort((a, b) => (b.start || '9999').localeCompare(a.start || '9999'));
   view().innerHTML = trips.length ? trips.map((tr) => {
-    const s = tripStats(tr); const p = s.planned ? Math.min(100, (s.paid / s.planned) * 100) : 0;
+    const s = tripStats(tr);
     return `<a class="card" href="#/trip/${tr.id}" style="display:block;color:inherit"><h2><span style="color:var(--text);font-size:17px">✈️ ${esc(tr.name)}</span><span class="chev">›</span></h2>
       <div class="muted small">${tr.start ? shortDate(tr.start) + (tr.end ? ' → ' + shortDate(tr.end) : '') : 'Dates à définir'}</div>
       <div class="stats"><div class="stat"><div class="label">Budget</div><div class="value">${eur0(s.planned)}</div></div><div class="stat"><div class="label">Payé</div><div class="value">${eur0(s.paid)}</div></div><div class="stat"><div class="label">Reste</div><div class="value">${eur0(s.remaining)}</div></div></div>
-      <div class="progress ${s.paid > s.planned && s.planned ? 'over' : ''}"><span style="width:${p}%"></span></div></a>`;
+      ${tripProgress(s)}</a>`;
   }).join('') : `<div class="empty"><div class="big">🧳</div><p>Crée un voyage pour budgétiser tes vols, hôtels et activités, puis rattache tes paiements à ce voyage.</p></div>`;
 };
 function editTripSheet(trip) {
@@ -882,14 +913,18 @@ ROUTES.trip = (id) => {
   const s = tripStats(trip);
   const pays = S.transactions.filter((t) => t.tripId === trip.id).sort((a, b) => b.date.localeCompare(a.date));
   const groups = TRIP_CATS.map((c) => ({ c, items: (trip.items || []).filter((i) => (i.cat || 'autre') === c.id) })).filter((g) => g.items.length);
+  const gap = round2(s.itemsPaid - s.paid);
   view().innerHTML = `
     <div class="card"><div class="muted small">${trip.start ? shortDate(trip.start) + (trip.end ? ' → ' + shortDate(trip.end) : '') : 'Dates à définir'}</div>
-      <div class="stats"><div class="stat"><div class="label">Budget prévu</div><div class="value">${eur0(s.planned)}</div></div><div class="stat"><div class="label">Déjà payé</div><div class="value">${eur0(s.paid)}</div></div><div class="stat"><div class="label">Reste à payer</div><div class="value">${eur0(s.remaining)}</div></div></div>
+      <div class="hero small" style="margin-top:6px">${eur0(s.planned)} <span class="muted small" style="font-weight:500">de budget total</span></div>
+      <div class="stats"><div class="stat"><div class="label">✅ Payé</div><div class="value">${eur0(s.paid)}</div></div><div class="stat"><div class="label">🟡 Réservé, à payer</div><div class="value">${eur0(s.reserved)}</div></div><div class="stat"><div class="label">⚪ À réserver</div><div class="value">${eur0(s.toBook)}</div></div></div>
+      ${tripProgress(s)}
       ${s.paid > s.planned && s.planned ? `<p class="small neg" style="margin:8px 0 0">⚠️ Dépassement de ${eur0(s.paid - s.planned)} par rapport au budget.</p>` : ''}
+      ${Math.abs(gap) >= 1 ? `<p class="small muted" style="margin:8px 0 0">ℹ️ Les postes marqués payés font ${eur0(s.itemsPaid)}, les paiements rattachés ${eur0(s.paid)}. ${gap > 0 ? 'Un paiement n’est peut-être pas encore rattaché à ce voyage.' : 'Un poste payé n’est peut-être pas encore coché.'}</p>` : ''}
       <div class="btn-row"><button class="btn small" id="addItem">+ Poste de budget</button><button class="btn small primary" id="addPay">+ Paiement</button></div></div>
     <div class="section-title">Budget par poste</div>
     ${groups.length ? groups.map((g) => `<div class="card" style="padding:8px 16px"><h2 style="margin:6px 0"><span>${g.c.icon} ${g.c.name}</span><span class="num">${eur(sum(g.items, (i) => i.amount))}</span></h2><ul class="list">
-      ${g.items.map((i) => `<li class="row" data-item="${i.id}"><span class="main"><div class="t1">${esc(i.label)}</div>${i.note ? `<div class="t2">${esc(i.note)}</div>` : ''}</span><span class="amt">${eur(i.amount)}</span></li>`).join('')}</ul></div>`).join('') : '<div class="card"><p class="muted" style="margin:0">Ajoute les postes prévus (vols, hôtels, activités…) pour connaître le coût total.</p></div>'}
+      ${g.items.map((i) => { const st = ITEM_STATUS[itemStatus(i)]; return `<li class="row" data-item="${i.id}"><span class="emoji" title="${st.label}" aria-label="${st.label}">${st.icon}</span><span class="main"><div class="t1">${esc(i.label)}</div><div class="t2">${st.label}${i.note ? ' · ' + esc(i.note) : ''}</div></span><span class="amt">${eur(i.amount)}</span></li>`; }).join('')}</ul></div>`).join('') : '<div class="card"><p class="muted" style="margin:0">Ajoute les postes prévus (vols, hôtels, activités…) pour connaître le coût total.</p></div>'}
     <div class="section-title">Paiements rattachés (${pays.length})</div>
     <div class="card" style="padding:4px 16px">${pays.length ? `<ul class="list">${pays.map(txRow).join('')}</ul>` : '<p class="muted">Quand tu ajoutes une dépense, choisis ce voyage dans le champ « Voyage ». Elle est déduite de ton compte comme une dépense normale et comptée ici.</p>'}</div>`;
   bindTxRows();
@@ -899,20 +934,29 @@ ROUTES.trip = (id) => {
 };
 function itemSheet(trip, item) {
   const ed = !!item;
+  let status = item ? itemStatus(item) : 'prevu';
+  const wasPaid = status === 'paye';
   openSheet(`<div class="sheet-head"><button data-a="x">Annuler</button><h3>${ed ? 'Modifier le poste' : 'Nouveau poste'}</h3><span style="width:50px"></span></div>
+    <div class="seg" id="iStatus">${Object.entries(ITEM_STATUS).reverse().map(([k, v]) => `<button data-st="${k}" class="${k === status ? 'on' : ''}">${v.icon} ${k === 'prevu' ? 'Prévu' : k === 'reserve' ? 'Réservé' : 'Payé'}</button>`).join('')}</div>
     <label class="field"><span>Poste</span><select class="input" id="iCat">${TRIP_CATS.map((c) => `<option value="${c.id}" ${item && item.cat === c.id ? 'selected' : ''}>${c.icon} ${c.name}</option>`).join('')}</select></label>
     <label class="field"><span>Description</span><input class="input" id="iLabel" value="${esc(item ? item.label : '')}" placeholder="Ex. Vol Paris → Tokyo"></label>
-    <label class="field"><span>Montant prévu (€)</span><input class="input" id="iAmt" inputmode="decimal" value="${item ? String(item.amount).replace('.', ',') : ''}"></label>
-    <label class="field"><span>Note</span><input class="input" id="iNote" value="${esc(item ? item.note || '' : '')}" placeholder="Remboursable jusqu'au…, payé le…"></label>
+    <label class="field"><span>Montant (€)</span><input class="input" id="iAmt" inputmode="decimal" value="${item ? String(item.amount).replace('.', ',') : ''}"></label>
+    <label class="field"><span>Note</span><input class="input" id="iNote" value="${esc(item ? item.note || '' : '')}" placeholder="Remboursable jusqu'au…, à payer sur place…"></label>
+    <label class="field" id="iTxWrap" style="display:${status === 'paye' && !wasPaid ? 'flex' : 'none'};gap:10px;align-items:center"><input type="checkbox" id="iTx" checked> <span style="margin:0">Ajouter aussi la dépense à mes opérations (date d'aujourd'hui)</span></label>
     <button class="btn primary block" data-a="ok">${ed ? 'Enregistrer' : 'Ajouter'}</button>
     ${ed ? '<button class="btn danger block" data-a="del" style="margin-top:8px">Supprimer</button>' : ''}`, (sh) => {
+    $$('[data-st]', sh).forEach((b) => (b.onclick = () => { status = b.dataset.st; $$('[data-st]', sh).forEach((x) => x.classList.toggle('on', x === b)); $('#iTxWrap', sh).style.display = status === 'paye' && !wasPaid ? 'flex' : 'none'; }));
     $('[data-a=x]', sh).onclick = closeSheet;
     $('[data-a=ok]', sh).onclick = async () => {
       const amount = parseAmount($('#iAmt', sh).value); const label = $('#iLabel', sh).value.trim();
       if (!label) return toast('Ajoute une description'); if (amount == null) return toast('Indique un montant');
-      const data = { cat: $('#iCat', sh).value, label, amount: round2(amount), note: $('#iNote', sh).value.trim() };
-      if (ed) Object.assign(item, data); else (trip.items = trip.items || []).push({ id: uid(), ...data });
-      await save(); closeSheet(); render();
+      const data = { cat: $('#iCat', sh).value, label, amount: round2(amount), note: $('#iNote', sh).value.trim(), status };
+      if (ed) Object.assign(item, data); else { item = { id: uid(), ...data }; (trip.items = trip.items || []).push(item); }
+      if (status === 'paye' && !wasPaid && $('#iTx', sh).checked) {
+        const tx = { id: uid(), date: todayISO(), amount: data.amount, categoryId: 'voyages', label: label, note: '', source: 'manual', tripId: trip.id };
+        S.transactions.push(tx); item.txId = tx.id;
+      }
+      await save(); closeSheet(); render(); toast(status === 'paye' && !wasPaid && $('#iTx', sh) && $('#iTx', sh).checked ? 'Poste payé, dépense ajoutée ✓' : 'Enregistré');
     };
     if (ed) $('[data-a=del]', sh).onclick = async () => { trip.items = trip.items.filter((i) => i !== item); await save(); closeSheet(); render(); };
   });
