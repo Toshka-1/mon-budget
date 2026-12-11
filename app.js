@@ -1,7 +1,7 @@
 'use strict';
 /* Mon Budget — appli de suivi de budget, 100 % locale (IndexedDB). */
 
-const APP_VERSION = '1.3.0';
+const APP_VERSION = '1.4.0';
 const DATA_VERSION = 1;
 
 /* ============================== Utilitaires ============================== */
@@ -497,6 +497,9 @@ function computeInsights() {
   const repasAvg = avgCatOver(full, 'repas');
   if (repasAvg > 30) out.push({ ic: '🍔', title: `Restos & fast-food : ${eur0(repasAvg)}/mois`, text: `Diviser par deux te ferait gagner environ ${eur0(repasAvg * 6)}/an.`, gain: repasAvg * 6, score: repasAvg * 6 });
 
+  // 6b. Abonnements détectés et hausses de prix
+  const detected = detectSubscriptions().filter((x) => x.active && !x.fixed);
+  for (const x of detected.filter((y) => y.increase > 0)) out.push({ ic: '⬆️', title: `${x.label} a augmenté de ${eur(x.increase)}`, text: `Il passe de ${eur(x.prevAmount)} à ${eur(x.monthly)} par mois, soit ${eur0(x.increase * 12)} de plus par an. C'est le bon moment pour vérifier si tu l'utilises assez.`, gain: x.increase * 12, score: 200 + x.increase * 12 });
   // 7. Abonnements
   const subs = avgCatOver(full, 'abonnements') + avgCatOver(full, 'telephone');
   if (subs > 15) out.push({ ic: '🎮', title: `Abonnements & téléphone : ${eur0(subs * 12)}/an`, text: "Fais le tri dans ce que tu utilises vraiment. Un forfait mobile à 10 € et un abonnement jeu en pause pendant les périodes chargées, ça compte sur l'année. Attention aussi aux hors forfait.", gain: subs * 12 * 0.25, score: subs * 3 });
@@ -711,7 +714,7 @@ function openTxSheet(tx, preset = {}) {
         let saved = tx;
         if (editing) Object.assign(tx, data); else { saved = { id: uid(), source: 'manual', ...data }; S.transactions.push(saved); }
         syncTripItem(saved, prevTrip, !editing);
-        await save(); closeSheet(); render(); toast(editing ? 'Modifié' : 'Ajouté ✓');
+        await save(); closeSheet(); render(); toast((editing ? 'Modifié' : 'Ajouté ✓') + budgetAlertAfterAdd(saved.categoryId, monthOf(saved.date)));
       }));
       if (editing) $('[data-a=del]', sh).onclick = () => confirmSheet('Supprimer ?', 'Cette opération sera supprimée définitivement.', 'Supprimer', async () => { S.transactions = S.transactions.filter((t) => t !== tx); for (const tr of S.trips) if (tr.items) tr.items = tr.items.filter((i) => i.txId !== tx.id); await save(); render(); toast('Supprimé'); });
       if (!editing) setTimeout(() => amountEl.focus(), 250);
@@ -741,6 +744,10 @@ ROUTES.home = () => {
   const day = new Date().getDate(); const dim = daysInMonth(cm);
   const tripsReserved = round2(sum(S.trips, (tr) => tripStats(tr).reserved));
   const deadlines = upcomingDeadlines(14);
+  const lastM = addMonths(cm, -1);
+  const showReport = day <= 10 && S.settings.reportSeen !== lastM && txOfMonth(lastM).length > 0;
+  const bstat = budgetStatus(cm); const dayFrac = day / dim;
+  const incs = recentIncreases().filter((x) => !(S.settings.incSeen || []).includes(x.key + x.lastDate));
   const tripsDue = round2(sum(S.trips, (tr) => { const x = tripStats(tr); return x.reserved + x.toBook; }));
 
   view().innerHTML = `
@@ -757,6 +764,7 @@ ROUTES.home = () => {
         <div class="stat"><div class="label">Épargné</div><div class="value">${eur0(t.tr)}</div></div>
       </div>
     </div>
+    ${showReport ? `<div class="card"><h2><span>📅 Bilan de ${MONTHS[+lastM.slice(5) - 1]}</span><button class="btn small" id="reportOk">OK, vu</button></h2>${reportHTML(monthReport(lastM))}<a class="small" href="#/recap" id="reportMore" style="display:inline-block;margin-top:8px">Voir le détail ›</a></div>` : ''}
     ${deadlines.map((x) => `<div class="banner" data-trip-link="${x.tr.id}" style="cursor:pointer"><span>⏰</span><span style="flex:1"><b>${esc(x.i.label)}</b> (${esc(x.tr.name)}) : date limite ${x.d === 0 ? "aujourd'hui" : 'dans ' + x.d + ' jour' + (x.d > 1 ? 's' : '')}</span><span class="chev">›</span></div>`).join('')}
     ${tripsDue > 0 ? `<a class="card" href="#/trips" style="display:block;color:inherit"><h2><span>🧳 Voyages : reste à payer</span><span class="chev">›</span></h2><div class="hero small">${eur0(tripsDue)}</div><div class="muted small">${eur0(tripsReserved)} déjà réservés, ${eur0(tripsDue - tripsReserved)} pas encore réservés. Garde cette somme de côté.</div></a>` : ''}
     ${top.length ? `<div class="card"><h2><span>Où part ton argent ce mois-ci</span><a href="#/recap">Tout ›</a></h2>
@@ -768,12 +776,17 @@ ROUTES.home = () => {
       <div class="small ${wPrev != null && wLast - wPrev >= 0 ? 'pos' : 'neg'}">${wPrev != null ? signed(wLast - wPrev, true) + ' vs ' + monthLabel(wm[wm.length - 2]).toLowerCase() : ''}</div>
       <div class="muted small">Valeurs à fin ${monthLabel(wm[wm.length - 1]).toLowerCase()}${wm[wm.length - 1] < addMonths(cm, -1) ? ' · pense à les mettre à jour' : ''}</div>
     </a>` : ''}
+    ${bstat.length ? `<div class="card"><h2><span>🎯 Budgets du mois</span><a href="#/budgets">Gérer ›</a></h2>${bstat.slice(0, 4).map((b) => budgetBar(b, dayFrac)).join('')}</div>` : ''}
+    ${incs.map((x) => `<div class="banner" data-subs-link style="cursor:pointer"><span>⬆️</span><span style="flex:1"><b>${esc(x.label)}</b> a augmenté : ${eur(x.prevAmount)} → ${eur(x.monthly)} (${eur0(x.increase * 12)}/an de plus)</span><span class="chev">›</span></div>`).join('')}
     ${ins.length ? `<div class="card"><h2><span>💡 Conseils</span><a href="#/insights">Tous ›</a></h2>${ins.map(insightHTML).join('')}</div>` : ''}
     <div class="card"><h2><span>Dernières opérations</span><a href="#/ops">Tout ›</a></h2><ul class="list">${recent.map(txRow).join('')}</ul></div>
   `;
   bindTxRows();
   $$('[data-cat-link]').forEach((el) => (el.onclick = () => { UI.month = cm; UI.catFilter = el.dataset.catLink; location.hash = '#/ops'; }));
   const b = $('#bkp'); if (b) b.onclick = exportJSON;
+  const ro = $('#reportOk'); if (ro) ro.onclick = async () => { S.settings.reportSeen = lastM; await save(); render(); };
+  const rm = $('#reportMore'); if (rm) rm.onclick = () => { UI.recapMonth = lastM; };
+  $$('[data-subs-link]').forEach((el) => (el.onclick = async () => { S.settings.incSeen = (S.settings.incSeen || []).concat(incs.map((x) => x.key + x.lastDate)); await save(); location.hash = '#/subs'; }));
   $$('[data-trip-link]').forEach((el) => (el.onclick = () => (location.hash = '#/trip/' + el.dataset.tripLink)));
 };
 
@@ -824,14 +837,15 @@ ROUTES.recap = () => {
   };
   view().innerHTML = `
     ${monthNav(mk)}
-    <div class="card">
+    ${mk < curMonth() ? `<div class="card"><h2><span>📅 Bilan de ${MONTHS[+mk.slice(5) - 1]}</span></h2>${reportHTML(monthReport(mk))}</div>` : `<div class="card">
       <div class="stats" style="margin-top:0">
         <div class="stat"><div class="label">Revenus</div><div class="value">${eur0(t.inc)}</div></div>
         <div class="stat"><div class="label">Dépenses</div><div class="value">${eur0(t.exp)}</div></div>
         <div class="stat"><div class="label">Solde</div><div class="value ${t.net >= 0 ? 'pos' : 'neg'}">${signed(t.net, true)}</div></div>
       </div>
       ${t.tr ? `<div class="muted small" style="margin-top:8px">🔁 ${eur(t.tr)} de virements internes / épargne (non comptés comme dépenses)</div>` : ''}
-    </div>
+    </div>`}
+    ${budgetStatus(mk).length ? `<div class="section-title">Budgets</div><div class="card">${budgetStatus(mk).map((b) => budgetBar(b, mk === curMonth() ? new Date().getDate() / daysInMonth(mk) : null)).join('')}</div>` : ''}
     <div class="section-title">Dépenses par catégorie</div>
     <div class="card">${exp.length ? exp.map((c) => catBar(c, maxE, 'expense')).join('') : '<p class="muted">Aucune dépense ce mois-ci.</p>'}
       ${prev.length ? `<p class="muted small" style="margin:8px 0 0">↑ ↓ comparé à ta moyenne des ${prev.length} mois précédents.</p>` : ''}</div>
@@ -869,7 +883,9 @@ ROUTES.more = () => {
     ['#/bets', '🎲', 'Paris sportifs', 'Bilan mises / gains'],
     ['#/import', '📥', 'Importer un relevé bancaire', 'Fichier CSV Société Générale'],
     ['#/recurring', '🔁', 'Opérations récurrentes', 'Argent des parents, prêt, frais…'],
-    ['#/categories', '🏷️', 'Catégories & budgets', 'Modifier, ajouter, fixer des plafonds'],
+    ['#/budgets', '🎯', 'Budgets & alertes', 'Plafonds par catégorie, alertes à 80 % et 100 %'],
+    ['#/subs', '📺', 'Abonnements & prélèvements', 'Détectés automatiquement, hausses de prix'],
+    ['#/categories', '🏷️', 'Catégories', 'Modifier, ajouter'],
     ['#/settings', '⚙️', 'Sauvegarde & réglages', 'Exporter, restaurer, envoyer à Claude'],
   ];
   view().innerHTML = `<div class="card menu" style="padding:4px 16px"><ul class="list">${items.map(([h, i, t, s]) => `<li class="row" onclick="location.hash='${h}'"><span class="emoji">${i}</span><span class="main"><div class="t1">${t}</div><div class="t2">${s}</div></span><span class="chev">›</span></li>`).join('')}</ul></div>
@@ -1037,6 +1053,136 @@ function itemSheet(trip, item, presetStatus) {
       else { closeSheet(); go(false); }
     };
   });
+}
+
+/* ---------- Budgets & alertes ---------- */
+function budgetStatus(mk = curMonth()) {
+  const txs = txOfMonth(mk);
+  return catsOf('expense').filter((c) => c.budget > 0).map((c) => {
+    const spent = round2(sum(txs.filter((t) => t.categoryId === c.id), (t) => t.amount));
+    return { c, spent, ratio: spent / c.budget };
+  }).sort((a, b) => b.ratio - a.ratio);
+}
+function budgetAlertAfterAdd(catId, mk) {
+  const c = cat(catId); if (!c.budget || c.type !== 'expense') return '';
+  const spent = sum(txOfMonth(mk).filter((t) => t.categoryId === catId), (t) => t.amount);
+  const r = spent / c.budget;
+  if (r >= 1) return ` · ⚠️ ${c.name} : budget dépassé (${eur0(spent)} / ${eur0(c.budget)})`;
+  if (r >= 0.8) return ` · 🟠 ${c.name} : ${Math.round(r * 100)} % du budget`;
+  return '';
+}
+function budgetBar(b, frac) {
+  const over = b.ratio >= 1; const warn = b.ratio >= 0.8;
+  return `<div class="cbar" data-cat-link="${b.c.id}"><div class="top"><span class="name">${b.c.icon} ${esc(b.c.name)}</span><span class="num">${over ? '⚠️ ' : warn ? '🟠 ' : ''}<b>${eur0(b.spent)}</b> / ${eur0(b.c.budget)}</span></div>
+    <div class="bar ${over ? 'over' : ''}" style="position:relative"><span style="width:${Math.min(100, b.ratio * 100)}%;${warn && !over ? 'background:var(--series-4)' : ''}"></span>${frac != null ? `<i class="pace" style="left:${Math.min(100, frac * 100)}%"></i>` : ''}</div>
+    <div class="sub"><span>${over ? 'Dépassé de ' + eur0(b.spent - b.c.budget) : 'Reste ' + eur0(b.c.budget - b.spent)}</span><span>${Math.round(b.ratio * 100)} %</span></div></div>`;
+}
+ROUTES.budgets = () => {
+  setTitle('Budgets & alertes', '#/more');
+  const cm = curMonth(); const prev = prevMonths(cm, 3); const frac = new Date().getDate() / daysInMonth(cm);
+  const rows = catsOf('expense').map((c) => ({ c, avg: round2(avgCatOver(prev, c.id)), spent: round2(sum(txOfMonth(cm).filter((t) => t.categoryId === c.id), (t) => t.amount)) }))
+    .filter((r) => r.avg > 0 || r.spent > 0 || r.c.budget).sort((a, b) => b.avg - a.avg);
+  const others = catsOf('expense').filter((c) => !rows.find((r) => r.c === c));
+  const bs = budgetStatus(cm);
+  view().innerHTML = `
+    ${bs.length ? `<div class="card"><h2><span>Ce mois-ci</span><span class="small">mois écoulé à ${Math.round(frac * 100)} %</span></h2>${bs.map((b) => budgetBar(b, frac)).join('')}<p class="muted small" style="margin:6px 0 0">Le trait vertical indique où tu devrais en être à cette date du mois.</p></div>` : ''}
+    <p class="muted small">Fixe un plafond mensuel par catégorie. Tu es alerté à 80 % (🟠) et à 100 % (⚠️), sur l'accueil et quand tu ajoutes une dépense. Laisse vide pour aucun plafond.</p>
+    <div class="card" style="padding:4px 16px">${rows.map((r) => `<div class="budget-row"><div><div class="t1">${r.c.icon} ${esc(r.c.name)}</div><div class="t2">Moyenne ${eur0(r.avg)}/mois · ce mois ${eur0(r.spent)}</div></div>
+      <input class="input" inputmode="decimal" data-bud="${r.c.id}" data-avg="${r.avg}" value="${r.c.budget ? String(r.c.budget).replace('.', ',') : ''}" placeholder="—" aria-label="Plafond ${esc(r.c.name)}"></div>`).join('')}
+      ${others.length ? `<details style="padding:10px 0"><summary class="small muted">Autres catégories (${others.length})</summary>${others.map((c) => `<div class="budget-row"><div><div class="t1">${c.icon} ${esc(c.name)}</div></div><input class="input" inputmode="decimal" data-bud="${c.id}" data-avg="0" value="${c.budget ? String(c.budget).replace('.', ',') : ''}" placeholder="—"></div>`).join('')}</details>` : ''}
+    </div>
+    <div class="btn-row"><button class="btn" id="suggest">Suggérer des plafonds</button><button class="btn primary" id="saveBud">Enregistrer</button></div>
+    <p class="muted small">« Suggérer » propose ta moyenne des 3 derniers mois moins 10 %, pour les catégories courantes (hors voyages, prêt et charges fixes).</p>`;
+  $('#suggest').onclick = () => {
+    let n = 0;
+    $$('[data-bud]').forEach((el) => { const avg = +el.dataset.avg; if (!el.value && avg >= 20 && !['voyages', 'pret', 'charges', 'frais', 'ecole', 'logement'].includes(el.dataset.bud)) { el.value = String(Math.max(5, Math.round((avg * 0.9) / 5) * 5)); n++; } });
+    toast(n ? n + ' plafond(s) proposé(s), vérifie puis enregistre' : 'Rien à suggérer');
+  };
+  $('#saveBud').onclick = async () => {
+    $$('[data-bud]').forEach((el) => { const c = S.categories.find((x) => x.id === el.dataset.bud); if (c) c.budget = el.value.trim() ? parseAmount(el.value) || 0 : 0; });
+    await save(); render(); toast('Budgets enregistrés ✓');
+  };
+  $$('[data-cat-link]').forEach((el) => (el.onclick = () => { UI.month = cm; UI.catFilter = el.dataset.catLink; location.hash = '#/ops'; }));
+};
+
+/* ---------- Abonnements & prélèvements détectés ---------- */
+const SUB_EXCLUDE = ['courses', 'cash', 'voyages', 'cadeaux', 'repas', 'divers', 'sorties', 'shopping', 'transport', 'paris'];
+const median = (a) => { const s = [...a].sort((x, y) => x - y); const m = Math.floor(s.length / 2); return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
+const subKey = (label) => normalize(label).replace(/[0-9]/g, ' ').replace(/[^A-Z ]/g, ' ').replace(/\s+/g, ' ').trim();
+function detectSubscriptions() {
+  const groups = new Map(); const ignored = S.settings.subIgnore || [];
+  for (const t of S.transactions) {
+    if (txType(t) !== 'expense' || SUB_EXCLUDE.includes(t.categoryId)) continue;
+    const key = subKey(t.label) || t.categoryId;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(t);
+  }
+  const out = [];
+  for (const [key, txs] of groups) {
+    if (ignored.includes(key)) continue;
+    txs.sort((a, b) => a.date.localeCompare(b.date));
+    const months = [...new Set(txs.map((t) => monthOf(t.date)))];
+    if (months.length < 2) continue;
+    const perMonth = months.map((m) => round2(sum(txs.filter((t) => monthOf(t.date) === m), (t) => t.amount)));
+    const med = median(perMonth);
+    if (perMonth.some((v) => Math.abs(v - med) > med * 0.25)) continue;
+    const last = txs[txs.length - 1];
+    const prevTx = [...txs].reverse().find((t) => monthOf(t.date) < monthOf(last.date));
+    const increase = prevTx && last.amount > prevTx.amount * 1.01 ? round2(last.amount - prevTx.amount) : 0;
+    const lastMonth = months[months.length - 1];
+    out.push({ key, label: last.label, categoryId: last.categoryId, monthly: round2(perMonth[perMonth.length - 1]), lastDate: last.date, count: months.length, increase, prevAmount: prevTx ? prevTx.amount : null, active: lastMonth >= addMonths(curMonth(), -1), fixed: txs.some((t) => t.source === 'recurring') });
+  }
+  return out.sort((a, b) => b.monthly - a.monthly);
+}
+function recentIncreases() { return detectSubscriptions().filter((s) => s.increase > 0 && s.active && daysUntil(s.lastDate) >= -45); }
+ROUTES.subs = () => {
+  setTitle('Abonnements', '#/more');
+  const all = detectSubscriptions(); const active = all.filter((s) => s.active); const old = all.filter((s) => !s.active);
+  const subs = active.filter((s) => !s.fixed); const fixed = active.filter((s) => s.fixed);
+  const tot = sum(active, (s) => s.monthly);
+  const row = (s) => `<li class="row wrap" data-sub="${esc(s.key)}"><span class="emoji">${cat(s.categoryId).icon}</span><span class="main"><div class="t1">${esc(s.label)}</div>
+    <div class="t2">${s.increase > 0 ? `<span class="badge">⬆️ +${eur(s.increase)} (avant ${eur(s.prevAmount)})</span> ` : ''}Vu ${s.count} mois · dernier le ${shortDate(s.lastDate)}${s.active ? '' : ' · plus vu depuis'}</div></span>
+    <span style="text-align:right"><div class="amt">${eur(s.monthly)}</div><div class="t2 muted small">${eur0(s.monthly * 12)}/an</div></span></li>`;
+  view().innerHTML = `
+    <div class="card"><div class="muted small">Total de ce qui revient chaque mois</div><div class="hero">${eur(tot)}<span class="muted small" style="font-weight:500"> /mois</span></div><div class="muted">soit ${eur0(tot * 12)} par an</div></div>
+    <p class="muted small">Détectés automatiquement : même libellé, au moins 2 mois de suite, montant stable. Touche une ligne si ce n'est pas un abonnement.</p>
+    ${subs.length ? `<div class="section-title">Abonnements</div><div class="card" style="padding:4px 16px"><ul class="list">${subs.map(row).join('')}</ul></div>` : ''}
+    ${fixed.length ? `<div class="section-title">Prélèvements fixes</div><div class="card" style="padding:4px 16px"><ul class="list">${fixed.map(row).join('')}</ul></div>` : ''}
+    ${old.length ? `<div class="section-title">Plus vus récemment (résiliés ?)</div><div class="card" style="padding:4px 16px"><ul class="list">${old.map(row).join('')}</ul></div>` : ''}
+    ${!all.length ? '<div class="empty"><div class="big">📺</div><p>Aucun abonnement détecté pour l’instant. Il faut au moins deux mois de dépenses.</p></div>' : ''}
+    ${(S.settings.subIgnore || []).length ? `<button class="btn block small" id="unIgnore">Réafficher les ${(S.settings.subIgnore || []).length} élément(s) masqué(s)</button>` : ''}`;
+  $$('[data-sub]').forEach((el) => (el.onclick = () => {
+    const s = all.find((x) => x.key === el.dataset.sub);
+    openSheet(`<div class="sheet-head"><h3>${esc(s.label)}</h3><button data-a="x">Fermer</button></div>
+      <div class="kv"><span>Montant mensuel</span><b>${eur(s.monthly)}</b></div><div class="kv"><span>Coût annuel</span><b>${eur(s.monthly * 12)}</b></div><div class="kv"><span>Vu</span><b>${s.count} mois</b></div>
+      <div class="btn-row" style="flex-direction:column"><button class="btn" data-a="ops">Voir les opérations</button><button class="btn danger" data-a="ign">Ce n'est pas un abonnement</button></div>`, (sh) => {
+      $('[data-a=x]', sh).onclick = closeSheet;
+      $('[data-a=ops]', sh).onclick = () => { closeSheet(); UI.search = s.label; location.hash = '#/ops'; };
+      $('[data-a=ign]', sh).onclick = async () => { (S.settings.subIgnore = S.settings.subIgnore || []).push(s.key); await save(); closeSheet(); render(); toast('Masqué'); };
+    });
+  }));
+  const u = $('#unIgnore'); if (u) u.onclick = async () => { S.settings.subIgnore = []; await save(); render(); };
+};
+
+/* ---------- Bilan du mois ---------- */
+function monthReport(mk) {
+  const txs = txOfMonth(mk); const t = totals(txs); const pm = addMonths(mk, -1); const pt = totals(txOfMonth(pm));
+  const prev = prevMonths(mk, 3);
+  const cats = byCategory(txs, 'expense').map((c) => ({ ...c, avg: avgCatOver(prev, c.id) }));
+  const ups = cats.filter((c) => c.id !== 'voyages' && c.avg > 0 && c.v - c.avg > 20 && c.v > c.avg * 1.25).sort((a, b) => (b.v - b.avg) - (a.v - a.avg)).slice(0, 2);
+  const downs = cats.filter((c) => c.id !== 'voyages' && c.avg - c.v > 20 && c.v < c.avg * 0.75).sort((a, b) => (b.avg - b.v) - (a.avg - a.v)).slice(0, 2);
+  const missing = prev.length ? catsOf('expense').filter((c) => c.id !== 'voyages' && !cats.find((x) => x.id === c.id) && avgCatOver(prev, c.id) > 30).map((c) => ({ id: c.id, v: 0, avg: avgCatOver(prev, c.id) })).slice(0, 1) : [];
+  return { mk, t, pt, hasPrev: txOfMonth(pm).length > 0, top: cats.slice(0, 3), ups, downs: downs.concat(missing).slice(0, 2), over: budgetStatus(mk).filter((b) => b.ratio >= 1) };
+}
+function reportHTML(r) {
+  const m = MONTHS[+r.mk.slice(5) - 1]; const pmName = MONTHS[+addMonths(r.mk, -1).slice(5) - 1];
+  const expDelta = r.hasPrev && r.pt.exp ? (r.t.exp - r.pt.exp) / r.pt.exp : null;
+  const line = (c, kind) => `<div class="kv"><span>${cat(c.id).icon} ${esc(cat(c.id).name)}</span><span class="num ${kind === 'up' ? 'neg' : 'pos'}">${eur0(c.v)} <span class="muted small">(moy. ${eur0(c.avg)})</span></span></div>`;
+  return `<div class="stats" style="margin-top:0"><div class="stat"><div class="label">Revenus</div><div class="value">${eur0(r.t.inc)}</div></div><div class="stat"><div class="label">Dépenses</div><div class="value">${eur0(r.t.exp)}</div></div><div class="stat"><div class="label">Solde</div><div class="value ${r.t.net >= 0 ? 'pos' : 'neg'}">${signed(r.t.net, true)}</div></div></div>
+    <p class="small" style="margin:10px 0 4px">${expDelta != null ? `Tu as dépensé <b>${expDelta >= 0 ? '+' : ''}${Math.round(expDelta * 100)} %</b> par rapport à ${pmName} (${eur0(r.pt.exp)}). ` : ''}${r.top.length ? `Tes plus gros postes en ${m} : ${r.top.map((c) => `${esc(cat(c.id).name)} (${eur0(c.v)})`).join(', ')}.` : ''}</p>
+    ${r.ups.length ? `<div class="small muted" style="margin-top:8px">📈 En hausse</div>${r.ups.map((c) => line(c, 'up')).join('')}` : ''}
+    ${r.downs.length ? `<div class="small muted" style="margin-top:8px">📉 En baisse, bien joué</div>${r.downs.map((c) => line(c, 'down')).join('')}` : ''}
+    ${r.over.length ? `<div class="small muted" style="margin-top:8px">⚠️ Au-dessus de tes plafonds</div>${r.over.map((b) => `<div class="kv"><span>${b.c.icon} ${esc(b.c.name)}</span><span class="num neg">${eur0(b.spent)} / ${eur0(b.c.budget)}</span></div>`).join('')}` : ''}`;
 }
 
 /* ---------- Patrimoine ---------- */
