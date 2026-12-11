@@ -1,7 +1,7 @@
 'use strict';
 /* Mon Budget — appli de suivi de budget, 100 % locale (IndexedDB). */
 
-const APP_VERSION = '1.0.0';
+const APP_VERSION = '1.1.0';
 const DATA_VERSION = 1;
 
 /* ============================== Utilitaires ============================== */
@@ -346,6 +346,47 @@ function prepareImport(items) {
   }).sort((a, b) => b.date.localeCompare(a.date));
 }
 
+/* ============================== Code d'import (copier / coller) ============================== */
+async function decodeImportCode(code) {
+  code = String(code || '').trim().replace(/\s+/g, '');
+  const m = code.match(/MB1:([A-Za-z0-9_\-=]+)/);
+  if (!m) throw new Error('Code non reconnu. Copie bien le bloc entier qui commence par MB1:');
+  if (typeof DecompressionStream === 'undefined') throw new Error('Ton navigateur est trop ancien pour ce code : utilise « Restaurer une sauvegarde » avec le fichier.');
+  const b64 = m[1].replace(/-/g, '+').replace(/_/g, '/');
+  const bin = Uint8Array.from(atob(b64 + '='.repeat((4 - (b64.length % 4)) % 4)), (c) => c.charCodeAt(0));
+  const stream = new Blob([bin]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+  const data = JSON.parse(await new Response(stream).text());
+  if (!data || !Array.isArray(data.transactions)) throw new Error('Code invalide');
+  return data;
+}
+function restoreData(data, onDone) {
+  const apply = async () => {
+    delete data.app; delete data.exportedAt;
+    S = migrate(data); applyRecurring(); await save();
+    toast('Données chargées ✓ (' + S.transactions.length + ' opérations)');
+    if (location.hash.startsWith('#import=')) history.replaceState(null, '', location.pathname + '#/home');
+    location.hash = '#/home'; render(); if (onDone) onDone();
+  };
+  if (!S.transactions.length && !S.snapshots.length) return apply();
+  confirmSheet('Remplacer tes données ?', `Ces données contiennent ${data.transactions.length} opérations${data.trips ? ', ' + data.trips.length + ' voyage(s)' : ''}. Ce qui est actuellement dans l'appli sera remplacé.`, 'Remplacer', apply, false);
+}
+async function pasteImport() {
+  let text = '';
+  try { if (navigator.clipboard && navigator.clipboard.readText) text = await navigator.clipboard.readText(); } catch (e) { text = ''; }
+  if (text && text.includes('MB1:')) {
+    try { return restoreData(await decodeImportCode(text)); } catch (err) { toast(err.message); }
+  }
+  openSheet(`<div class="sheet-head"><button data-a="x">Annuler</button><h3>Coller le code</h3><span style="width:50px"></span></div>
+    <p class="small muted" style="margin-top:0">Copie le code envoyé par Claude (il commence par <b>MB1:</b>), puis colle-le ici.</p>
+    <textarea class="input" id="codeIn" rows="6" placeholder="MB1:…" style="font-family:ui-monospace,monospace;font-size:12px"></textarea>
+    <button class="btn primary block" data-a="ok" style="margin-top:12px">Charger les données</button>`, (sh) => {
+    $('[data-a=x]', sh).onclick = closeSheet;
+    $('[data-a=ok]', sh).onclick = async () => {
+      try { const d = await decodeImportCode($('#codeIn', sh).value); closeSheet(); restoreData(d); } catch (err) { toast(err.message); }
+    };
+  });
+}
+
 /* ============================== Export ============================== */
 function download(filename, content, mime) {
   const blob = new Blob([content], { type: mime });
@@ -653,7 +694,8 @@ ROUTES.home = () => {
   const cm = curMonth(); const txs = txOfMonth(cm); const t = totals(txs);
   if (!S.transactions.length && !S.snapshots.length) {
     view().innerHTML = `<div class="empty"><div class="big">👋</div><h2>Bienvenue !</h2><p>Commence par ajouter une dépense avec le bouton <b>+</b>, importer ton relevé bancaire, ou restaurer une sauvegarde.</p>
-      <div class="btn-row" style="flex-direction:column"><a class="btn primary" href="#/import">Importer un relevé CSV</a><a class="btn" href="#/settings">Restaurer une sauvegarde</a></div></div>`;
+      <div class="btn-row" style="flex-direction:column"><button class="btn primary" id="pasteCode">📋 Coller mon code de données</button><a class="btn" href="#/import">Importer un relevé CSV</a><a class="btn" href="#/settings">Restaurer une sauvegarde</a></div></div>`;
+    $('#pasteCode').onclick = pasteImport;
     return;
   }
   const spentPct = t.inc > 0 ? Math.min(100, (t.exp / t.inc) * 100) : 0;
@@ -1125,6 +1167,7 @@ ROUTES.settings = () => {
       <button class="btn primary block" id="bJson">Exporter une sauvegarde (.json)</button>
       <p class="muted small">C'est aussi ce fichier qu'il faut envoyer à Claude pour une analyse détaillée.</p>
       <label class="btn block" style="margin-top:8px">Restaurer une sauvegarde<input type="file" id="restore" accept=".json,application/json" hidden></label>
+      <button class="btn block" id="pasteCode2" style="margin-top:8px">📋 Coller un code de données</button>
     </div>
     <div class="card"><h2><span>📤 Export tableur</span></h2>
       <button class="btn block" id="bCsv">Exporter les opérations (.csv pour Excel)</button></div>
@@ -1136,17 +1179,14 @@ ROUTES.settings = () => {
       <button class="btn danger block" id="wipe" style="margin-top:8px">Effacer toutes les données</button></div>`;
   $('#bJson').onclick = exportJSON;
   $('#bCsv').onclick = exportCSV;
+  $('#pasteCode2').onclick = pasteImport;
   $('#persist').onclick = async () => { if (navigator.storage && navigator.storage.persist) { const ok = await navigator.storage.persist(); toast(ok ? 'Stockage protégé ✓' : 'Ajoute l’appli à l’écran d’accueil pour protéger le stockage'); } else toast('Non disponible sur ce navigateur'); };
   $('#restore').onchange = async (e) => {
     const f = e.target.files[0]; if (!f) return;
     try {
       const data = JSON.parse(await f.text());
       if (!data || !Array.isArray(data.transactions)) throw new Error();
-      const n = data.transactions.length;
-      confirmSheet('Restaurer cette sauvegarde ?', `Elle contient ${n} opérations${data.trips ? ', ' + data.trips.length + ' voyage(s)' : ''}. Tes données actuelles sur ce téléphone seront remplacées.`, 'Restaurer', async () => {
-        delete data.app; delete data.exportedAt;
-        S = migrate(data); applyRecurring(); await save(); toast('Sauvegarde restaurée ✓'); location.hash = '#/home'; render();
-      }, false);
+      restoreData(data);
     } catch { toast('Ce fichier n’est pas une sauvegarde valide'); }
     e.target.value = '';
   };
@@ -1164,6 +1204,7 @@ function render() {
 }
 let lastRoute = '';
 window.addEventListener('hashchange', () => {
+  if (location.hash.startsWith('#import=')) { decodeImportCode('MB1:' + location.hash.slice(8)).then((d) => restoreData(d)).catch((e) => toast(e.message)); return; }
   const r = location.hash.split('/')[1] || 'home';
   if (r !== 'ops' && lastRoute === 'ops') { UI.catFilter = ''; UI.search = ''; }
   lastRoute = r; closeSheet(); render(); window.scrollTo(0, 0);
@@ -1189,7 +1230,12 @@ async function init() {
   $('#fab').onclick = () => openTxSheet(null);
   $('#sheetBackdrop').onclick = closeSheet;
   lastRoute = location.hash.split('/')[1] || 'home';
-  render();
+  if (location.hash.startsWith('#import=')) {
+    const code = 'MB1:' + location.hash.slice(8).replace(/^MB1:/, '');
+    history.replaceState(null, '', location.pathname + '#/home');
+    render();
+    try { restoreData(await decodeImportCode(code)); } catch (err) { toast(err.message); }
+  } else render();
   if (n) toast(n + ' opération(s) récurrente(s) ajoutée(s)');
   if ('serviceWorker' in navigator && location.protocol !== 'file:') {
     navigator.serviceWorker.register('sw.js').then((reg) => {
