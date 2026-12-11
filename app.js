@@ -1,7 +1,7 @@
 'use strict';
 /* Mon Budget — appli de suivi de budget, 100 % locale (IndexedDB). */
 
-const APP_VERSION = '1.4.0';
+const APP_VERSION = '1.5.0';
 const DATA_VERSION = 1;
 
 /* ============================== Utilitaires ============================== */
@@ -135,6 +135,7 @@ function defaultState() {
     transactions: [],
     recurring: [],
     trips: [],
+    splits: [],
     assets: DEFAULT_ASSETS.map((a) => ({ ...a })),
     snapshots: [],
     rules: [],
@@ -878,6 +879,7 @@ ROUTES.more = () => {
   setTitle('Plus');
   const items = [
     ['#/trips', '✈️', 'Voyages', 'Budgets et coûts de chaque voyage'],
+    ['#/split', '👥', 'Partage des frais', 'Qui a payé quoi, qui doit combien'],
     ['#/wealth', '📈', 'Patrimoine & placements', 'Livret A, PEA, assurance vie…'],
     ['#/insights', '💡', 'Analyses & conseils', 'Où économiser, comment mieux placer'],
     ['#/bets', '🎲', 'Paris sportifs', 'Bilan mises / gains'],
@@ -999,6 +1001,7 @@ ROUTES.trip = (id) => {
       ${tripProgress(s)}
       ${nDays > 0 ? `<p class="small muted" style="margin:8px 0 0">${nDays} jour${nDays > 1 ? 's' : ''} · ${eur0(s.planned / nDays)} par jour en moyenne</p>` : ''}
       <div class="btn-row"><button class="btn small" id="addItem">+ À prévoir</button><button class="btn small primary" id="addSpent">+ Dépense payée</button></div></div>
+    ${S.splits.filter((g) => g.tripId === trip.id).map((g) => `<a class="card" href="#/split/${g.id}" style="display:flex;align-items:center;gap:10px;color:inherit;padding:12px 16px"><span style="font-size:20px">👥</span><span style="flex:1"><b>${esc(g.name)}</b><div class="small muted">${splitSummaryLine(g)}</div></span><span class="chev">›</span></a>`).join('')}
     ${dl.length ? `<div class="banner"><span>⏰</span><span style="flex:1">${dl.map((x) => `<b>${esc(x.i.label)}</b> : date limite ${x.d === 0 ? "aujourd'hui" : 'dans ' + x.d + ' j'} (${shortDate(x.i.deadline)})`).join('<br>')}</span></div>` : ''}
     ${groups.length ? groups.map((g) => `<div class="card" style="padding:8px 16px"><h2 style="margin:6px 0"><span>${g.c.icon} ${g.c.name}</span><span class="num">${eur(sum(g.items, (i) => i.amount))}</span></h2><ul class="list">
       ${g.items.map((i) => { const st = ITEM_STATUS[itemStatus(i)]; const sub = [st.label, i.deadline && itemStatus(i) !== 'paye' ? '⏰ ' + shortDate(i.deadline) : '', i.note ? esc(i.note) : ''].filter(Boolean).join(' · '); return `<li class="row" data-item="${i.id}"><span class="emoji" title="${st.label}" aria-label="${st.label}">${st.icon}</span><span class="main"><div class="t1">${esc(i.label)}</div><div class="t2">${sub}</div></span><span class="amt">${eur(i.amount)}</span></li>`; }).join('')}</ul></div>`).join('') : '<div class="card"><p class="muted" style="margin:0">Ajoute ce que tu prévois (vols, hôtels, activités…) avec leur statut : prévu, réservé ou payé. Le total te donne le coût du voyage.</p></div>'}
@@ -1183,6 +1186,212 @@ function reportHTML(r) {
     ${r.ups.length ? `<div class="small muted" style="margin-top:8px">📈 En hausse</div>${r.ups.map((c) => line(c, 'up')).join('')}` : ''}
     ${r.downs.length ? `<div class="small muted" style="margin-top:8px">📉 En baisse, bien joué</div>${r.downs.map((c) => line(c, 'down')).join('')}` : ''}
     ${r.over.length ? `<div class="small muted" style="margin-top:8px">⚠️ Au-dessus de tes plafonds</div>${r.over.map((b) => `<div class="kv"><span>${b.c.icon} ${esc(b.c.name)}</span><span class="num neg">${eur0(b.spent)} / ${eur0(b.c.budget)}</span></div>`).join('')}` : ''}`;
+}
+
+/* ---------- Partage des frais ---------- */
+const ME = 'me';
+const pName = (g, id) => (g.people.find((p) => p.id === id) || { name: '?' }).name;
+function splitBalances(g) {
+  const bal = {}; g.people.forEach((p) => (bal[p.id] = 0));
+  for (const e of g.entries) {
+    if (e.kind === 'settle') { bal[e.paidBy] = (bal[e.paidBy] || 0) + e.amount; bal[e.to] = (bal[e.to] || 0) - e.amount; continue; }
+    const among = e.among && e.among.length ? e.among : g.people.map((p) => p.id);
+    bal[e.paidBy] = (bal[e.paidBy] || 0) + e.amount;
+    const share = e.amount / among.length;
+    among.forEach((id) => (bal[id] = (bal[id] || 0) - share));
+  }
+  Object.keys(bal).forEach((k) => (bal[k] = round2(bal[k])));
+  return bal;
+}
+function splitTransfers(g) {
+  const bal = splitBalances(g);
+  const cred = Object.entries(bal).filter(([, v]) => v > 0.004).map(([id, v]) => ({ id, v })).sort((a, b) => b.v - a.v);
+  const debt = Object.entries(bal).filter(([, v]) => v < -0.004).map(([id, v]) => ({ id, v: -v })).sort((a, b) => b.v - a.v);
+  const out = [];
+  let i = 0, j = 0;
+  while (i < debt.length && j < cred.length) {
+    const x = round2(Math.min(debt[i].v, cred[j].v));
+    if (x > 0) out.push({ from: debt[i].id, to: cred[j].id, amount: x });
+    debt[i].v = round2(debt[i].v - x); cred[j].v = round2(cred[j].v - x);
+    if (debt[i].v <= 0.004) i++;
+    if (cred[j].v <= 0.004) j++;
+  }
+  return out;
+}
+function splitSummaryLine(g) {
+  const b = splitBalances(g)[ME] || 0;
+  if (Math.abs(b) < 0.01) return 'Tout est réglé ✓';
+  return b > 0 ? `On te doit ${eur(b)}` : `Tu dois ${eur(-b)}`;
+}
+function splitStats(g) {
+  const exp = g.entries.filter((e) => e.kind !== 'settle');
+  const total = round2(sum(exp, (e) => e.amount));
+  const mine = round2(sum(exp, (e) => { const among = e.among && e.among.length ? e.among : g.people.map((p) => p.id); return among.includes(ME) ? e.amount / among.length : 0; }));
+  const paidByMe = round2(sum(exp.filter((e) => e.paidBy === ME), (e) => e.amount));
+  return { total, mine, paidByMe };
+}
+ROUTES.split = (id) => {
+  if (id) return splitDetail(id);
+  setTitle('Partage des frais', '#/more');
+  $('#topRight').innerHTML = '<button class="btn small primary" id="newGroup">+ Groupe</button>';
+  $('#newGroup').onclick = () => groupSheet();
+  const groups = [...S.splits].reverse();
+  view().innerHTML = groups.length ? groups.map((g) => {
+    const b = splitBalances(g)[ME] || 0; const st = splitStats(g);
+    return `<a class="card" href="#/split/${g.id}" style="display:block;color:inherit"><h2><span style="color:var(--text);font-size:17px">👥 ${esc(g.name)}</span><span class="chev">›</span></h2>
+      <div class="muted small">${g.people.map((p) => esc(p.name)).join(', ')}${g.tripId && S.trips.find((t) => t.id === g.tripId) ? ' · ✈️ ' + esc(S.trips.find((t) => t.id === g.tripId).name) : ''}</div>
+      <div class="kv" style="margin-top:8px"><span>Total des dépenses</span><b class="num">${eur(st.total)}</b></div>
+      <div class="kv"><span>${Math.abs(b) < 0.01 ? 'Équilibre' : b > 0 ? 'On te doit' : 'Tu dois'}</span><b class="num ${Math.abs(b) < 0.01 ? '' : b > 0 ? 'pos' : 'neg'}">${Math.abs(b) < 0.01 ? 'Réglé ✓' : eur(Math.abs(b))}</b></div></a>`;
+  }).join('') : `<div class="empty"><div class="big">👥</div><p>Crée un groupe pour un voyage, une colocation ou une soirée : note qui paie quoi, l'appli calcule qui doit combien à qui.</p><button class="btn primary" id="newGroup2">Créer un groupe</button></div>`;
+  const n2 = $('#newGroup2'); if (n2) n2.onclick = () => groupSheet();
+};
+function groupSheet(g) {
+  const ed = !!g;
+  const others = g ? g.people.filter((p) => p.id !== ME).map((p) => p.name).join(', ') : '';
+  openSheet(`<div class="sheet-head"><button data-a="x">Annuler</button><h3>${ed ? 'Modifier le groupe' : 'Nouveau groupe'}</h3><span style="width:50px"></span></div>
+    <label class="field"><span>Nom</span><input class="input" id="gName" value="${esc(g ? g.name : '')}" placeholder="Ex. Bali avec Emma"></label>
+    <label class="field"><span>Avec qui ? (prénoms séparés par des virgules)</span><input class="input" id="gPeople" value="${esc(others)}" placeholder="Ex. Emma, Lucas"></label>
+    ${S.trips.length ? `<label class="field"><span>Voyage lié (facultatif)</span><select class="input" id="gTrip"><option value="">Aucun</option>${S.trips.map((t) => `<option value="${t.id}" ${g && g.tripId === t.id ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</select></label>` : ''}
+    <button class="btn primary block" data-a="ok">${ed ? 'Enregistrer' : 'Créer'}</button>
+    ${ed ? '<button class="btn danger block" data-a="del" style="margin-top:8px">Supprimer le groupe</button>' : ''}`, (sh) => {
+    $('[data-a=x]', sh).onclick = closeSheet;
+    $('[data-a=ok]', sh).onclick = async () => {
+      const name = $('#gName', sh).value.trim(); if (!name) return toast('Donne un nom au groupe');
+      const names = $('#gPeople', sh).value.split(',').map((x) => x.trim()).filter(Boolean);
+      if (!names.length) return toast('Ajoute au moins une personne');
+      const tr = $('#gTrip', sh);
+      if (ed) {
+        const keep = g.people.filter((p) => p.id === ME || names.includes(p.name));
+        for (const n of names) if (!keep.find((p) => p.name === n)) keep.push({ id: uid(), name: n });
+        const removed = g.people.filter((p) => !keep.includes(p));
+        if (removed.some((p) => g.entries.some((e) => e.paidBy === p.id || e.to === p.id || (e.among || []).includes(p.id)))) return toast('Impossible de retirer quelqu’un qui a déjà des dépenses');
+        Object.assign(g, { name, people: keep, tripId: tr ? tr.value || null : g.tripId });
+      } else {
+        g = { id: uid(), name, tripId: tr ? tr.value || null : null, people: [{ id: ME, name: 'Moi' }, ...names.map((n) => ({ id: uid(), name: n }))], entries: [] };
+        S.splits.push(g);
+      }
+      await save(); closeSheet(); location.hash = '#/split/' + g.id; render();
+    };
+    if (ed) $('[data-a=del]', sh).onclick = () => confirmSheet('Supprimer le groupe ?', 'Les dépenses du groupe seront supprimées. Celles ajoutées à tes opérations restent.', 'Supprimer', async () => { S.splits = S.splits.filter((x) => x !== g); await save(); location.hash = '#/split'; });
+  });
+}
+function splitDetail(id) {
+  const g = S.splits.find((x) => x.id === id);
+  if (!g) { location.hash = '#/split'; return; }
+  setTitle(g.name, '#/split');
+  $('#topRight').innerHTML = '<button class="btn small" id="editGroup">Modifier</button>';
+  $('#editGroup').onclick = () => groupSheet(g);
+  const st = splitStats(g); const tr = splitTransfers(g); const bal = splitBalances(g);
+  const entries = [...g.entries].sort((a, b) => b.date.localeCompare(a.date));
+  view().innerHTML = `
+    <div class="card"><div class="muted small">${g.people.map((p) => esc(p.name)).join(', ')}</div>
+      <div class="stats"><div class="stat"><div class="label">Total</div><div class="value">${eur0(st.total)}</div></div><div class="stat"><div class="label">Ta part</div><div class="value">${eur0(st.mine)}</div></div><div class="stat"><div class="label">Tu as payé</div><div class="value">${eur0(st.paidByMe)}</div></div></div>
+      <div class="hero small ${bal[ME] > 0.004 ? 'pos' : bal[ME] < -0.004 ? 'neg' : ''}" style="margin-top:10px">${splitSummaryLine(g)}</div>
+      <div class="btn-row"><button class="btn small primary" id="addShared">+ Dépense</button><button class="btn small" id="shareSplit">📤 Partager le récap</button></div></div>
+    <div class="section-title">Pour équilibrer</div>
+    <div class="card" style="padding:4px 16px">${tr.length ? `<ul class="list">${tr.map((t, k) => `<li class="row" style="cursor:default"><span class="main"><div class="t1">${esc(pName(g, t.from))} → ${esc(pName(g, t.to))}</div><div class="t2">${t.from === ME ? 'Tu dois rembourser' : t.to === ME ? 'Te doit' : 'Entre eux'}</div></span><span class="amt">${eur(t.amount)}</span><button class="btn small" data-settle="${k}" style="margin-left:8px">Réglé</button></li>`).join('')}</ul>` : '<p class="muted">Tout le monde est à l’équilibre ✓</p>'}</div>
+    <div class="section-title">Dépenses (${entries.length})</div>
+    <div class="card" style="padding:4px 16px">${entries.length ? `<ul class="list">${entries.map((e) => {
+      if (e.kind === 'settle') return `<li class="row wrap" data-entry="${e.id}"><span class="emoji">🤝</span><span class="main"><div class="t1">${esc(pName(g, e.paidBy))} a remboursé ${esc(pName(g, e.to))}</div><div class="t2">${shortDate(e.date)}</div></span><span class="amt muted">${eur(e.amount)}</span></li>`;
+      const among = e.among && e.among.length ? e.among : g.people.map((p) => p.id);
+      const forWho = among.length === g.people.length ? 'pour tout le monde' : 'pour ' + among.map((x) => pName(g, x)).join(', ');
+      return `<li class="row wrap" data-entry="${e.id}"><span class="emoji">🧾</span><span class="main"><div class="t1">${esc(e.label)}</div><div class="t2">Payé par ${esc(pName(g, e.paidBy))}, ${esc(forWho)} · ${shortDate(e.date)}${e.txId ? ' · 💳' : ''}</div></span><span class="amt">${eur(e.amount)}</span></li>`;
+    }).join('')}</ul>` : '<p class="muted">Ajoute la première dépense avec le bouton « + Dépense ».</p>'}</div>
+    <p class="muted small">💳 = ajoutée à tes opérations. Quand tu paies pour le groupe, la dépense complète est comptée dans ton budget. Quand on te rembourse, l'appli peut ajouter le remboursement en revenu.</p>`;
+  $('#addShared').onclick = () => sharedSheet(g);
+  $$('[data-entry]').forEach((el) => (el.onclick = () => { const e = g.entries.find((x) => x.id === el.dataset.entry); if (e.kind === 'settle') settleSheet(g, null, e); else sharedSheet(g, e); }));
+  $$('[data-settle]').forEach((el) => (el.onclick = () => settleSheet(g, tr[+el.dataset.settle])));
+  $('#shareSplit').onclick = async () => {
+    const lines = [`👥 ${g.name} : ${eur(st.total)} de dépenses`];
+    for (const p of g.people) lines.push(`• ${p.name} : ${(bal[p.id] || 0) >= 0 ? '+' : ''}${eur(bal[p.id] || 0)}`);
+    lines.push(tr.length ? 'Pour équilibrer :' : 'Tout est réglé ✓');
+    for (const t of tr) lines.push(`→ ${pName(g, t.from)} doit ${eur(t.amount)} à ${pName(g, t.to)}`);
+    const text = lines.join('\n');
+    if (navigator.share && /iPhone|iPad|Android/i.test(navigator.userAgent)) navigator.share({ text }).catch(() => {});
+    else { try { await navigator.clipboard.writeText(text); toast('Récap copié ✓'); } catch { toast('Copie impossible'); } }
+  };
+}
+function sharedSheet(g, e) {
+  const ed = !!e;
+  const trip = g.tripId ? S.trips.find((t) => t.id === g.tripId) : null;
+  const linked = e && e.txId ? S.transactions.find((t) => t.id === e.txId) : null;
+  let among = e ? (e.among && e.among.length ? [...e.among] : g.people.map((p) => p.id)) : g.people.map((p) => p.id);
+  let paidBy = e ? e.paidBy : ME;
+  const catOpts = catsOf('expense').map((c) => `<option value="${c.id}" ${c.id === (trip ? 'voyages' : 'repas') ? 'selected' : ''}>${c.icon} ${esc(c.name)}</option>`).join('');
+  openSheet(`<div class="sheet-head"><button data-a="x">Annuler</button><h3>${ed ? 'Modifier' : 'Dépense partagée'}</h3><span style="width:50px"></span></div>
+    <label class="field"><span>Description</span><input class="input" id="sLabel" value="${esc(e ? e.label : '')}" placeholder="Ex. Resto, taxi, courses…"></label>
+    <div class="inline-fields"><label class="field"><span>Montant (€)</span><input class="input" id="sAmt" inputmode="decimal" value="${e ? String(e.amount).replace('.', ',') : ''}"></label>
+    <label class="field"><span>Date</span><input class="input" type="date" id="sDate" value="${e ? e.date : todayISO()}"></label></div>
+    <label class="field"><span>Payé par</span><div class="seg" id="sPaid">${g.people.map((p) => `<button data-pb="${p.id}" class="${p.id === paidBy ? 'on' : ''}">${esc(p.name)}</button>`).join('')}</div></label>
+    <label class="field"><span>Pour qui</span><div class="chips" id="sAmong" style="grid-template-columns:repeat(3,1fr)">${g.people.map((p) => `<button class="chip ${among.includes(p.id) ? 'on' : ''}" data-am="${p.id}" style="min-height:44px">${esc(p.name)}</button>`).join('')}</div></label>
+    <p class="small muted" id="sShare"></p>
+    <div id="sTxWrap" style="display:${paidBy === ME && !linked ? 'block' : 'none'}">
+      <label class="field" style="display:flex;gap:10px;align-items:center"><input type="checkbox" id="sTx" ${ed ? '' : 'checked'}> <span style="margin:0">Ajouter à mes dépenses (montant total payé)</span></label>
+      <label class="field"><span>Catégorie</span><select class="input" id="sCat">${catOpts}</select></label>
+    </div>
+    ${linked ? `<p class="small muted">💳 Comptée dans tes opérations du ${shortDate(linked.date)}.</p>` : ''}
+    <button class="btn primary block" data-a="ok">${ed ? 'Enregistrer' : 'Ajouter'}</button>
+    ${ed ? '<button class="btn danger block" data-a="del" style="margin-top:8px">Supprimer</button>' : ''}`, (sh) => {
+    const upd = () => {
+      const a = parseAmount($('#sAmt', sh).value) || 0;
+      $('#sShare', sh).textContent = among.length ? `${eur(a / among.length)} par personne (${among.length})` : 'Choisis au moins une personne';
+      $('#sTxWrap', sh).style.display = paidBy === ME && !linked ? 'block' : 'none';
+    };
+    upd(); $('#sAmt', sh).oninput = upd;
+    $$('[data-pb]', sh).forEach((b) => (b.onclick = () => { paidBy = b.dataset.pb; $$('[data-pb]', sh).forEach((x) => x.classList.toggle('on', x === b)); upd(); }));
+    $$('[data-am]', sh).forEach((b) => (b.onclick = () => { const id = b.dataset.am; among = among.includes(id) ? among.filter((x) => x !== id) : [...among, id]; b.classList.toggle('on', among.includes(id)); upd(); }));
+    $('[data-a=x]', sh).onclick = closeSheet;
+    $('[data-a=ok]', sh).onclick = async () => {
+      const label = $('#sLabel', sh).value.trim(); const amount = parseAmount($('#sAmt', sh).value); const date = $('#sDate', sh).value || todayISO();
+      if (!label) return toast('Ajoute une description'); if (!amount || amount <= 0) return toast('Indique un montant'); if (!among.length) return toast('Choisis pour qui');
+      const data = { kind: 'expense', label, amount: round2(amount), date, paidBy, among: among.length === g.people.length ? [] : among };
+      if (ed) Object.assign(e, data); else { e = { id: uid(), ...data }; g.entries.push(e); }
+      if (linked) {
+        if (paidBy === ME) Object.assign(linked, { amount: data.amount, label, date });
+        else { S.transactions = S.transactions.filter((t) => t !== linked); delete e.txId; }
+      } else if (paidBy === ME && $('#sTx', sh).checked) {
+        const tx = { id: uid(), date, amount: data.amount, categoryId: $('#sCat', sh).value, label: label + ' (' + g.name + ')', note: 'Dépense partagée', source: 'manual', tripId: trip && $('#sCat', sh).value === 'voyages' ? trip.id : undefined };
+        S.transactions.push(tx); e.txId = tx.id;
+        if (tx.tripId) syncTripItem(tx, undefined, true);
+      }
+      await save(); closeSheet(); render(); toast('Enregistré');
+    };
+    if (ed) $('[data-a=del]', sh).onclick = () => confirmSheet('Supprimer cette dépense ?', linked ? 'Elle sera aussi retirée de tes opérations.' : 'Elle sera retirée du groupe.', 'Supprimer', async () => {
+      g.entries = g.entries.filter((x) => x !== e);
+      if (linked) { S.transactions = S.transactions.filter((t) => t !== linked); for (const t of S.trips) if (t.items) t.items = t.items.filter((i) => i.txId !== linked.id); }
+      await save(); render();
+    });
+  });
+}
+function settleSheet(g, t, existing) {
+  const ed = !!existing;
+  const from = ed ? existing.paidBy : t.from; const to = ed ? existing.to : t.to;
+  const linked = existing && existing.txId ? S.transactions.find((x) => x.id === existing.txId) : null;
+  const involvesMe = from === ME || to === ME;
+  openSheet(`<div class="sheet-head"><button data-a="x">Annuler</button><h3>Remboursement</h3><span style="width:50px"></span></div>
+    <p><b>${esc(pName(g, from))}</b> rembourse <b>${esc(pName(g, to))}</b></p>
+    <label class="field"><span>Montant (€)</span><input class="input" id="rAmt" inputmode="decimal" value="${String(ed ? existing.amount : t.amount).replace('.', ',')}"></label>
+    ${involvesMe && !linked ? `<label class="field" style="display:flex;gap:10px;align-items:center"><input type="checkbox" id="rTx" ${ed ? '' : 'checked'}> <span style="margin:0">${to === ME ? 'Ajouter en revenu (Remboursements)' : 'Ajouter à mes dépenses'}</span></label>` : ''}
+    ${linked ? `<p class="small muted">💳 Compté dans tes opérations du ${shortDate(linked.date)}.</p>` : ''}
+    <button class="btn primary block" data-a="ok">${ed ? 'Enregistrer' : 'Marquer comme réglé'}</button>
+    ${ed ? '<button class="btn danger block" data-a="del" style="margin-top:8px">Annuler ce remboursement</button>' : ''}`, (sh) => {
+    $('[data-a=x]', sh).onclick = closeSheet;
+    $('[data-a=ok]', sh).onclick = async () => {
+      const amount = parseAmount($('#rAmt', sh).value); if (!amount || amount <= 0) return toast('Indique un montant');
+      let e = existing;
+      if (ed) e.amount = round2(amount); else { e = { id: uid(), kind: 'settle', label: 'Remboursement', amount: round2(amount), date: todayISO(), paidBy: from, to }; g.entries.push(e); }
+      if (linked) linked.amount = round2(amount);
+      else if (involvesMe && $('#rTx', sh) && $('#rTx', sh).checked) {
+        const trip = g.tripId ? S.trips.find((x) => x.id === g.tripId) : null;
+        const tx = to === ME
+          ? { id: uid(), date: todayISO(), amount: round2(amount), categoryId: 'remboursements', label: 'Remboursement de ' + pName(g, from) + ' (' + g.name + ')', note: 'Partage des frais', source: 'manual' }
+          : { id: uid(), date: todayISO(), amount: round2(amount), categoryId: trip ? 'voyages' : 'divers', label: 'Remboursement à ' + pName(g, to) + ' (' + g.name + ')', note: 'Partage des frais', source: 'manual', tripId: trip ? trip.id : undefined };
+        S.transactions.push(tx); e.txId = tx.id;
+      }
+      await save(); closeSheet(); render(); toast('Remboursement enregistré ✓');
+    };
+    if (ed) $('[data-a=del]', sh).onclick = async () => { g.entries = g.entries.filter((x) => x !== existing); if (linked) S.transactions = S.transactions.filter((x) => x !== linked); await save(); closeSheet(); render(); };
+  });
 }
 
 /* ---------- Patrimoine ---------- */
@@ -1442,6 +1651,7 @@ ROUTES.settings = () => {
     <div class="card"><h2><span>ℹ️ Infos</span></h2>
       <div class="kv"><span>Opérations</span><b>${S.transactions.length}</b></div>
       <div class="kv"><span>Voyages</span><b>${S.trips.length}</b></div>
+      <div class="kv"><span>Groupes de partage</span><b>${S.splits.length}</b></div>
       <div class="kv"><span>Version</span><b>${APP_VERSION}</b></div>
       <button class="btn block" id="persist" style="margin-top:8px">Protéger le stockage</button>
       <button class="btn danger block" id="wipe" style="margin-top:8px">Effacer toutes les données</button></div>`;
