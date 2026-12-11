@@ -1,0 +1,1204 @@
+'use strict';
+/* Mon Budget — appli de suivi de budget, 100 % locale (IndexedDB). */
+
+const APP_VERSION = '1.0.0';
+const DATA_VERSION = 1;
+
+/* ============================== Utilitaires ============================== */
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => Array.from(el.querySelectorAll(s));
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+const pad = (n) => String(n).padStart(2, '0');
+const round2 = (n) => Math.round((n + Number.EPSILON) * 100) / 100;
+const sum = (arr, f = (x) => x) => arr.reduce((a, x) => a + (f(x) || 0), 0);
+const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+
+const fmtEur = new Intl.NumberFormat('fr-FR', { style: 'currency', currency: 'EUR' });
+const fmtEur0 = new Intl.NumberFormat('fr-FR', { style: 'currency', currency: 'EUR', maximumFractionDigits: 0 });
+const eur = (n) => fmtEur.format(n || 0);
+const eur0 = (n) => fmtEur0.format(Math.round(n || 0));
+const signed = (n, zeroDec) => (n > 0 ? '+' : n < 0 ? '−' : '') + (zeroDec ? eur0(Math.abs(n)) : eur(Math.abs(n)));
+const pct = (n) => (n > 0 ? '+' : '') + Math.round(n * 100) + ' %';
+
+const MONTHS = ['janvier', 'février', 'mars', 'avril', 'mai', 'juin', 'juillet', 'août', 'septembre', 'octobre', 'novembre', 'décembre'];
+const MONTHS_SHORT = ['janv.', 'févr.', 'mars', 'avr.', 'mai', 'juin', 'juil.', 'août', 'sept.', 'oct.', 'nov.', 'déc.'];
+const DAYS = ['dimanche', 'lundi', 'mardi', 'mercredi', 'jeudi', 'vendredi', 'samedi'];
+
+const toISO = (d) => d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+const todayISO = () => toISO(new Date());
+const curMonth = () => todayISO().slice(0, 7);
+const monthOf = (iso) => iso.slice(0, 7);
+const monthLabel = (mk) => { const [y, m] = mk.split('-'); return cap(MONTHS[+m - 1]) + ' ' + y; };
+const monthShort = (mk) => { const [y, m] = mk.split('-'); return MONTHS_SHORT[+m - 1] + (m === '01' ? ' ' + y.slice(2) : ''); };
+const addMonths = (mk, n) => { const [y, m] = mk.split('-').map(Number); const d = new Date(y, m - 1 + n, 1); return d.getFullYear() + '-' + pad(d.getMonth() + 1); };
+const daysInMonth = (mk) => { const [y, m] = mk.split('-').map(Number); return new Date(y, m, 0).getDate(); };
+const dayLabel = (iso) => { const d = new Date(iso + 'T12:00:00'); const t = todayISO(); if (iso === t) return "Aujourd'hui"; const y = new Date(); y.setDate(y.getDate() - 1); if (iso === toISO(y)) return 'Hier'; return cap(DAYS[d.getDay()]) + ' ' + d.getDate() + ' ' + MONTHS[d.getMonth()]; };
+const shortDate = (iso) => { if (!iso) return ''; const [y, m, d] = iso.split('-'); return +d + ' ' + MONTHS_SHORT[+m - 1] + ' ' + y; };
+const monthsBetween = (a, b) => { const out = []; let m = a; while (m <= b) { out.push(m); m = addMonths(m, 1); } return out; };
+
+function parseAmount(s) {
+  if (typeof s === 'number') return s;
+  s = String(s ?? '').replace(/[\s  €]/g, '');
+  if (!s) return null;
+  // "1.234,56" -> "1234.56" ; "1,234.56" -> "1234.56"
+  if (s.includes(',') && s.includes('.')) {
+    if (s.lastIndexOf(',') > s.lastIndexOf('.')) s = s.replace(/\./g, '').replace(',', '.');
+    else s = s.replace(/,/g, '');
+  } else s = s.replace(',', '.');
+  const n = parseFloat(s);
+  return isNaN(n) ? null : n;
+}
+const normalize = (s) => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toUpperCase().replace(/\s+/g, ' ').trim();
+
+/* ============================== Stockage ============================== */
+const Store = {
+  db: null,
+  async open() {
+    if (this.db) return this.db;
+    this.db = await new Promise((res, rej) => {
+      const r = indexedDB.open('mon-budget', 1);
+      r.onupgradeneeded = () => r.result.createObjectStore('kv');
+      r.onsuccess = () => res(r.result);
+      r.onerror = () => rej(r.error);
+    });
+    return this.db;
+  },
+  async get(k) {
+    try {
+      const db = await this.open();
+      return await new Promise((res, rej) => { const q = db.transaction('kv').objectStore('kv').get(k); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
+    } catch (e) { const v = localStorage.getItem('mb:' + k); return v ? JSON.parse(v) : undefined; }
+  },
+  async set(k, v) {
+    try {
+      const db = await this.open();
+      await new Promise((res, rej) => { const t = db.transaction('kv', 'readwrite'); t.objectStore('kv').put(v, k); t.oncomplete = res; t.onerror = () => rej(t.error); });
+    } catch (e) { localStorage.setItem('mb:' + k, JSON.stringify(v)); }
+  },
+};
+
+/* ============================== Données par défaut ============================== */
+const DEFAULT_CATEGORIES = [
+  // Dépenses
+  { id: 'courses', name: 'Courses', icon: '🛒', type: 'expense' },
+  { id: 'repas', name: 'Restos & fast-food', icon: '🍔', type: 'expense' },
+  { id: 'cash', name: 'Retrait cash', icon: '💵', type: 'expense' },
+  { id: 'cadeaux', name: 'Cadeaux', icon: '🎁', type: 'expense' },
+  { id: 'voyages', name: 'Voyages', icon: '✈️', type: 'expense' },
+  { id: 'sorties', name: 'Sorties & soirées', icon: '🍸', type: 'expense' },
+  { id: 'abonnements', name: 'Abonnements & jeux', icon: '🎮', type: 'expense' },
+  { id: 'telephone', name: 'Téléphone & internet', icon: '📱', type: 'expense' },
+  { id: 'sante', name: 'Santé & sport', icon: '💪', type: 'expense' },
+  { id: 'transport', name: 'Transport', icon: '🚗', type: 'expense' },
+  { id: 'shopping', name: 'Shopping', icon: '🛍️', type: 'expense' },
+  { id: 'ecole', name: 'École', icon: '🎓', type: 'expense' },
+  { id: 'logement', name: 'Logement', icon: '🏠', type: 'expense' },
+  { id: 'paris', name: 'Paris sportifs (mises)', icon: '🎲', type: 'expense' },
+  { id: 'pret', name: 'Prêt', icon: '💳', type: 'expense' },
+  { id: 'charges', name: 'Charges fixes', icon: '📄', type: 'expense' },
+  { id: 'frais', name: 'Frais bancaires', icon: '🏦', type: 'expense' },
+  { id: 'divers', name: 'Divers', icon: '📦', type: 'expense' },
+  // Revenus
+  { id: 'parents', name: 'Argent des parents', icon: '👪', type: 'income' },
+  { id: 'salaire', name: 'Salaire', icon: '💼', type: 'income' },
+  { id: 'cadeaux-recus', name: 'Cadeaux reçus', icon: '💝', type: 'income' },
+  { id: 'ventes', name: 'Ventes & reventes', icon: '🏷️', type: 'income' },
+  { id: 'gains-paris', name: 'Gains paris sportifs', icon: '🍀', type: 'income' },
+  { id: 'remboursements', name: 'Remboursements', icon: '↩️', type: 'income' },
+  { id: 'petits-revenus', name: 'Petits revenus en ligne', icon: '💻', type: 'income' },
+  { id: 'autres-revenus', name: 'Autres revenus', icon: '➕', type: 'income' },
+  // Mouvements internes (ni revenu ni dépense)
+  { id: 'epargne', name: 'Épargne & virements internes', icon: '🔁', type: 'transfer' },
+];
+
+const DEFAULT_ASSETS = [
+  { id: 'livret-a', name: 'Livret A', kind: 'livret' },
+  { id: 'pea', name: 'PEA (titres)', kind: 'pea' },
+  { id: 'pea-especes', name: 'PEA (espèces)', kind: 'cash' },
+  { id: 'assurance-vie', name: 'Assurance vie', kind: 'av' },
+];
+
+const TRIP_CATS = [
+  { id: 'vol', name: 'Vols', icon: '🛫' },
+  { id: 'hebergement', name: 'Hébergement', icon: '🏨' },
+  { id: 'activite', name: 'Activités', icon: '🎟️' },
+  { id: 'transport', name: 'Transport sur place', icon: '🚕' },
+  { id: 'repas', name: 'Repas & boissons', icon: '🍽️' },
+  { id: 'autre', name: 'Autres frais', icon: '🧾' },
+];
+
+function defaultState() {
+  return {
+    version: DATA_VERSION,
+    categories: DEFAULT_CATEGORIES.map((c) => ({ ...c, budget: 0 })),
+    transactions: [],
+    recurring: [],
+    trips: [],
+    assets: DEFAULT_ASSETS.map((a) => ({ ...a })),
+    snapshots: [],
+    rules: [],
+    settings: { lastBackup: null, createdAt: todayISO() },
+  };
+}
+
+let S = null; // état courant
+const UI = { month: curMonth(), recapMonth: curMonth(), search: '', catFilter: '' };
+
+async function save() { await Store.set('state', S); }
+
+function migrate(st) {
+  const base = defaultState();
+  st = { ...base, ...st };
+  st.settings = { ...base.settings, ...(st.settings || {}) };
+  for (const c of base.categories) if (!st.categories.find((x) => x.id === c.id)) st.categories.push(c);
+  st.version = DATA_VERSION;
+  return st;
+}
+
+/* ============================== Accès données ============================== */
+const cat = (id) => S.categories.find((c) => c.id === id) || { id, name: 'Sans catégorie', icon: '❔', type: 'expense' };
+const catsOf = (type) => S.categories.filter((c) => c.type === type);
+const txType = (t) => cat(t.categoryId).type;
+const txOfMonth = (mk) => S.transactions.filter((t) => t.date.startsWith(mk));
+function totals(txs) {
+  let inc = 0, exp = 0, tr = 0;
+  for (const t of txs) { const ty = txType(t); if (ty === 'income') inc += t.amount; else if (ty === 'expense') exp += t.amount; else tr += t.amount; }
+  return { inc: round2(inc), exp: round2(exp), net: round2(inc - exp), tr: round2(tr) };
+}
+function byCategory(txs, type) {
+  const m = new Map();
+  for (const t of txs) if (txType(t) === type) m.set(t.categoryId, (m.get(t.categoryId) || 0) + t.amount);
+  return [...m.entries()].map(([id, v]) => ({ id, v: round2(v) })).sort((a, b) => b.v - a.v);
+}
+function firstMonth() {
+  let m = curMonth();
+  for (const t of S.transactions) if (t.date.slice(0, 7) < m) m = t.date.slice(0, 7);
+  return m;
+}
+/** Mois complets précédents (pour les moyennes), au plus n. */
+function prevMonths(mk, n) {
+  const fm = firstMonth(); const out = [];
+  for (let i = 1; i <= n; i++) { const m = addMonths(mk, -i); if (m < fm) break; out.push(m); }
+  return out;
+}
+function avgCatOver(months, catId) { if (!months.length) return 0; return sum(months, (m) => sum(txOfMonth(m).filter((t) => t.categoryId === catId), (t) => t.amount)) / months.length; }
+function sortedSnapshots() { return [...S.snapshots].sort((a, b) => a.month.localeCompare(b.month)); }
+function wealthMonths() { return [...new Set(S.snapshots.map((s) => s.month))].sort(); }
+function wealthAt(mk) { return sum(S.snapshots.filter((s) => s.month === mk), (s) => s.value); }
+function assetValueAt(assetId, mk) { const s = S.snapshots.find((x) => x.assetId === assetId && x.month === mk); return s ? s.value : null; }
+function lastAssetValue(assetId) { const s = sortedSnapshots().filter((x) => x.assetId === assetId); return s.length ? s[s.length - 1] : null; }
+
+/* ============================== Récurrences ============================== */
+function applyRecurring() {
+  const cm = curMonth(); const today = new Date().getDate(); let added = 0;
+  for (const r of S.recurring) {
+    if (!r.active) continue;
+    let m = r.lastApplied ? addMonths(r.lastApplied, 1) : (r.startMonth || cm);
+    while (m <= cm) {
+      const day = Math.min(r.day || 1, daysInMonth(m));
+      if (m === cm && today < day) break;
+      S.transactions.push({ id: uid(), date: m + '-' + pad(day), amount: r.amount, categoryId: r.categoryId, label: r.label, note: '', source: 'recurring', recurringId: r.id });
+      r.lastApplied = m; added++;
+      m = addMonths(m, 1);
+    }
+  }
+  return added;
+}
+
+/* ============================== Catégorisation automatique ============================== */
+const BUILTIN_RULES = [
+  [/RETRAIT|DAB\b/, 'cash'],
+  [/CARREFOUR|LECLERC|AUCHAN|LIDL|INTERMARCHE|MONOPRIX|FRANPRIX|CASINO|SUPER U|HYPER U|\bU EXPRESS|ALDI|NETTO|PICARD|GRAND FRAIS|SPAR\b|MAXI ?MARCHE|COOP\b|BIOCOOP|NATURALIA|PRIMEUR|BOULANGERIE|MASSY/, 'courses'],
+  [/MC ?DO|MCDONALD|KFC|BURGER|QUICK\b|UBER ?EATS|DELIVEROO|JUST ?EAT|RESTAU|PIZZ|SUSHI|KEBAB|TACOS|STARBUCKS|SUBWAY|BRASSERIE|CAFE\b|O'TACOS|FIVE GUYS|SHAKE ?SHACK/, 'repas'],
+  [/BETCLIC|WINAMAX|UNIBET|PMU|PARIONS|FDJ|ZEBET|BWIN|PARIONSSPORT/, 'paris'],
+  [/FREE MOBILE|FREE TELECOM|\bFREE\b|SFR|ORANGE|BOUYGUES|SOSH|RED BY/, 'telephone'],
+  [/NETFLIX|SPOTIFY|DEEZER|XBOX|GAME ?PASS|MICROSOFT|PLAYSTATION|SONY|STEAM|NINTENDO|DISNEY|PRIME VIDEO|AMAZON PRIME|CANAL|APPLE\.COM|ITUNES|GOOGLE PLAY|YOUTUBE|TWITCH|CHATGPT|OPENAI|ANTHROPIC|CLAUDE/, 'abonnements'],
+  [/SNCF|RATP|NAVIGO|UBER(?! ?EATS)|BOLT|BLABLACAR|TOTAL ?ENERGIES|ESSO|SHELL|BP\b|AVIA|STATION|PEAGE|VINCI|SANEF|APRR|PARKING|INDIGO|TRANSDEV|TCL|STAS|LIME\b|DOTT/, 'transport'],
+  [/AIRBNB|BOOKING|EXPEDIA|HOTEL|AIR ?FRANCE|EASYJET|RYANAIR|TRANSAVIA|VUELING|SCOOT|GETYOURGUIDE|GET YOUR GUIDE|12GO|AGODA|TRIP\.COM|OPODO|LASTMINUTE/, 'voyages'],
+  [/PHARMA|DOCTOLIB|MEDECIN|DENTISTE|OPTIC|BASIC ?FIT|FITNESS|KEEP COOL|ON AIR|MYPROTEIN|DECATHLON|CREATINE|NUTRIMUSCLE|PROZIS/, 'sante'],
+  [/AMAZON|FNAC|DARTY|BOULANGER|ZARA|H ?& ?M|UNIQLO|NIKE|ADIDAS|JD SPORTS|SEPHORA|ACTION\b|IKEA|CDISCOUNT|ALIEXPRESS|SHEIN|VINTED|LEBONCOIN/, 'shopping'],
+  [/CVEC|ECOLE|UNIVERSITE|CROUS|SCOLARITE|BDE/, 'ecole'],
+  [/LOYER|EDF|ENGIE|TOTALENERGIES ELEC|ASSURANCE HABITATION|VEOLIA/, 'logement'],
+  [/ECHEANCE PRET|ECH PRET|REMBOURSEMENT PRET|\bPRET\b/, 'pret'],
+  [/FRAIS|COTISATION|COMMISSION|OPTION|AGIOS|JAZZ|CARTE VISA|ABONNEMENT BANCAIRE|SOBRIO/, 'frais'],
+  [/BAR\b|PUB\b|NICOLAS|V AND B|CINEMA|UGC|PATHE|GAUMONT|FNAC SPECTACLE|TICKETMASTER|DISCOTHEQUE|CLUB\b/, 'sorties'],
+];
+const BUILTIN_INCOME_RULES = [
+  [/BETCLIC|WINAMAX|UNIBET|PMU|PARIONS|FDJ|ZEBET|BWIN/, 'gains-paris'],
+  [/FREECASH|PAYPAL|LYDIA|SUMERIA/, 'petits-revenus'],
+  [/SALAIRE|PAIE\b|PAYE\b/, 'salaire'],
+  [/REMBOURS|AVOIR|CAUTION|CPAM|AMELI|MUTUELLE|RETOUR/, 'remboursements'],
+  [/VINTED|LEBONCOIN|TICKETSWAP|REVENTE/, 'ventes'],
+];
+const TRANSFER_RE = /LIVRET|LDDS|PEA\b|ASSURANCE VIE|EPARGNE|VIR(EMENT)? (PERM|INTERNE)|BOURSORAMA|TRADE REPUBLIC|BOURSE DIRECT/;
+
+function cleanLabel(raw) {
+  let s = String(raw || '').replace(/\s+/g, ' ').trim();
+  s = s.replace(/^CARTE\s+X\d{4}\s*/i, '')
+    .replace(/^(PRLV|PRELEVEMENT)\s+SEPA\s*/i, 'Prélèvement ')
+    .replace(/^VIR(EMENT)?\s+(INST(ANTANE)?\s+)?(RECU|EMIS|SEPA)?\s*/i, 'Virement ')
+    .replace(/\b\d{2}\/\d{2}(\/\d{2,4})?\b/g, ' ')
+    .replace(/\b(COMMERCE ELECTRONIQUE|PAIEMENT PAR CARTE|CB|DE:|POUR:|REF:|MOTIF:|ID:)\b/gi, ' ')
+    .replace(/\b[A-Z0-9]{14,}\b/g, ' ')
+    .replace(/\s+/g, ' ').trim();
+  const title = (x) => x.toLowerCase().replace(/(^|[\s\-'])([a-zà-ÿ])/g, (m, a, b) => a + b.toUpperCase());
+  const m = s.match(/^(Prélèvement |Virement )(.*)$/);
+  if (m) { if (m[2] === m[2].toUpperCase()) s = m[1] + title(m[2]); }
+  else if (s === s.toUpperCase()) s = title(s);
+  return s || String(raw || '').trim();
+}
+function merchantKey(label) {
+  const words = normalize(label).replace(/[^A-Z ]/g, ' ').split(' ').filter((w) => w.length >= 3 && !['PRELEVEMENT', 'VIREMENT', 'CARTE', 'PAIEMENT', 'SEPA'].includes(w));
+  return words.slice(0, 2).join(' ');
+}
+function guessCategory(label, isIncome) {
+  const n = normalize(label);
+  for (const r of S.rules) if (r.pattern && n.includes(r.pattern)) { const ty = cat(r.categoryId).type; if (ty === 'transfer' || (ty === 'income') === isIncome) return r.categoryId; }
+  if (TRANSFER_RE.test(n)) return 'epargne';
+  const rules = isIncome ? BUILTIN_INCOME_RULES : BUILTIN_RULES;
+  for (const [re, id] of rules) if (re.test(n) && S.categories.find((c) => c.id === id)) return id;
+  // Même libellé déjà catégorisé à la main ?
+  const prev = S.transactions.slice().reverse().find((t) => normalize(t.label) === n && (txType(t) === 'income') === isIncome);
+  if (prev) return prev.categoryId;
+  return isIncome ? 'autres-revenus' : 'divers';
+}
+function learnRule(label, categoryId) {
+  const key = merchantKey(label);
+  if (!key || key.length < 3) return false;
+  const ex = S.rules.find((r) => r.pattern === key);
+  if (ex) ex.categoryId = categoryId; else S.rules.push({ pattern: key, categoryId });
+  return true;
+}
+
+/* ============================== CSV ============================== */
+function decodeFile(buf) {
+  let text = new TextDecoder('utf-8').decode(buf);
+  if (text.includes('�')) text = new TextDecoder('windows-1252').decode(buf);
+  return text.replace(/^﻿/, '');
+}
+function parseCSV(text) {
+  const lines = text.split(/\r?\n/).filter((l) => l.trim());
+  const sample = lines.slice(0, 10).join('\n');
+  const delim = [';', ',', '\t'].map((d) => [d, (sample.match(new RegExp(d === '\t' ? '\t' : '\\' + d, 'g')) || []).length]).sort((a, b) => b[1] - a[1])[0][0];
+  const rows = []; let row = [], field = '', q = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (q) { if (c === '"') { if (text[i + 1] === '"') { field += '"'; i++; } else q = false; } else field += c; }
+    else if (c === '"') q = true;
+    else if (c === delim) { row.push(field); field = ''; }
+    else if (c === '\n' || c === '\r') { if (c === '\r' && text[i + 1] === '\n') i++; row.push(field); rows.push(row); row = []; field = ''; }
+    else field += c;
+  }
+  if (field || row.length) { row.push(field); rows.push(row); }
+  return rows.map((r) => r.map((x) => x.replace(/^="?|"$/g, '').trim())).filter((r) => r.some((x) => x));
+}
+function parseDate(s) {
+  s = String(s || '').trim();
+  let m = s.match(/^(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{2,4})/);
+  if (m) { let y = +m[3]; if (y < 100) y += 2000; return y + '-' + pad(+m[2]) + '-' + pad(+m[1]); }
+  m = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (m) return m[1] + '-' + m[2] + '-' + m[3];
+  return null;
+}
+/** Détecte les colonnes d'un relevé bancaire (Société Générale et formats proches). */
+function analyzeBankCSV(rows) {
+  const hIdx = rows.findIndex((r) => r.some((c) => /date/i.test(c)) && r.some((c) => /montant|d[ée]bit|cr[ée]dit/i.test(c)));
+  if (hIdx < 0) throw new Error("Je ne trouve pas la ligne d'en-tête (Date, Libellé, Montant…) dans ce fichier.");
+  const h = rows[hIdx].map((c) => normalize(c));
+  const find = (...res) => { for (const re of res) { const i = h.findIndex((c) => re.test(c)); if (i >= 0) return i; } return -1; };
+  const col = {
+    date: find(/DATE (DE L.)?OPERATION/, /DATE DE COMPTABILISATION/, /^DATE$/, /DATE/),
+    label: find(/LIBELLE (DE L.)?OPERATION/, /^LIBELLE$/, /LIBELLE/, /DESCRIPTION/),
+    detail: find(/DETAIL/, /INFORMATIONS COMPLEMENTAIRES/),
+    amount: find(/MONTANT/),
+    debit: find(/^DEBIT/),
+    credit: find(/^CREDIT/),
+  };
+  if (col.date < 0 || col.label < 0 || (col.amount < 0 && col.debit < 0 && col.credit < 0)) throw new Error("Colonnes non reconnues. Il me faut au moins Date, Libellé et Montant (ou Débit/Crédit).");
+  const out = [];
+  for (const r of rows.slice(hIdx + 1)) {
+    const date = parseDate(r[col.date]); if (!date) continue;
+    let amt;
+    if (col.amount >= 0 && r[col.amount]) amt = parseAmount(r[col.amount]);
+    else { const d = parseAmount(r[col.debit] || '') || 0; const c = parseAmount(r[col.credit] || '') || 0; amt = round2(c - Math.abs(d)); }
+    if (amt == null || amt === 0) continue;
+    let rawLabel = r[col.label] || '';
+    if (col.detail >= 0 && r[col.detail] && rawLabel.length < 12) rawLabel += ' ' + r[col.detail];
+    out.push({ date, amount: amt, raw: rawLabel });
+  }
+  return out;
+}
+function prepareImport(items) {
+  return items.map((it) => {
+    const isIncome = it.amount > 0;
+    const label = cleanLabel(it.raw);
+    const amount = round2(Math.abs(it.amount));
+    const importKey = it.date + '|' + amount.toFixed(2) + '|' + normalize(it.raw);
+    let dup = null;
+    if (S.transactions.some((t) => t.importKey === importKey)) dup = 'Déjà importée';
+    else {
+      const d0 = new Date(it.date + 'T12:00:00').getTime();
+      const near = S.transactions.find((t) => t.source !== 'csv' && Math.abs(t.amount - amount) < 0.01 && (txType(t) === 'income') === isIncome && Math.abs(new Date(t.date + 'T12:00:00').getTime() - d0) <= 4 * 86400000);
+      if (near) dup = 'Déjà saisie ? (' + esc(near.label || cat(near.categoryId).name) + ')';
+    }
+    return { ...it, label, amount, isIncome, categoryId: guessCategory(it.raw, isIncome), importKey, dup, include: !dup };
+  }).sort((a, b) => b.date.localeCompare(a.date));
+}
+
+/* ============================== Export ============================== */
+function download(filename, content, mime) {
+  const blob = new Blob([content], { type: mime });
+  const file = new File([blob], filename, { type: mime });
+  if (navigator.canShare && navigator.canShare({ files: [file] }) && /iPhone|iPad|Android/i.test(navigator.userAgent)) {
+    navigator.share({ files: [file], title: filename }).catch(() => {});
+    return;
+  }
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = filename;
+  document.body.appendChild(a); a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+}
+function exportJSON() {
+  S.settings.lastBackup = todayISO(); save();
+  download('budget-sauvegarde-' + todayISO() + '.json', JSON.stringify({ app: 'mon-budget', exportedAt: new Date().toISOString(), ...S }, null, 1), 'application/json');
+}
+function exportCSV() {
+  const lines = [['Date', 'Type', 'Catégorie', 'Libellé', 'Montant', 'Voyage', 'Note'].join(';')];
+  for (const t of [...S.transactions].sort((a, b) => a.date.localeCompare(b.date))) {
+    const c = cat(t.categoryId); const ty = c.type === 'income' ? 'Revenu' : c.type === 'expense' ? 'Dépense' : 'Virement interne';
+    const trip = t.tripId ? (S.trips.find((x) => x.id === t.tripId) || {}).name || '' : '';
+    lines.push([t.date, ty, c.name, t.label, String(c.type === 'expense' ? -t.amount : t.amount).replace('.', ','), trip, t.note || ''].map((v) => '"' + String(v ?? '').replace(/"/g, '""') + '"').join(';'));
+  }
+  download('budget-operations-' + todayISO() + '.csv', '﻿' + lines.join('\r\n'), 'text/csv');
+}
+
+/* ============================== Analyses ============================== */
+function computeInsights() {
+  const out = [];
+  const cm = curMonth();
+  const full = prevMonths(cm, 6); // mois complets précédents
+  if (!S.transactions.length) return out;
+  const nFull = full.length || 1;
+  const avgExp = full.length ? sum(full, (m) => totals(txOfMonth(m)).exp) / nFull : totals(txOfMonth(cm)).exp;
+  const avgInc = full.length ? sum(full, (m) => totals(txOfMonth(m)).inc) / nFull : totals(txOfMonth(cm)).inc;
+
+  const avgTrips = avgCatOver(full, 'voyages');
+  // 1. Taux d'épargne
+  if (avgInc > 0) {
+    const rate = (avgInc - avgExp) / avgInc;
+    out.push({ ic: rate >= 0.2 ? '🟢' : rate >= 0 ? '🟡' : '🔴', title: "Taux d'épargne : " + Math.round(rate * 100) + ' %',
+      text: `Sur les ${full.length || 1} derniers mois, tu gagnes en moyenne ${eur0(avgInc)}/mois et tu dépenses ${eur0(avgExp)}/mois` + (avgTrips > 20 ? ` (dont ${eur0(avgTrips)}/mois de voyages : hors voyages, ton taux serait de ${Math.round(((avgInc - avgExp + avgTrips) / avgInc) * 100)} %)` : '') + (rate < 0.2 ? '. Viser 20 % est un bon repère.' : '. Bien joué, continue comme ça.'), score: rate < 0 ? 900 : 100 });
+  }
+
+  // 2. Frais bancaires et de placement
+  const months12 = prevMonths(cm, 12);
+  if (months12.length) {
+    const frais = sum(months12, (m) => sum(txOfMonth(m).filter((t) => t.categoryId === 'frais'), (t) => t.amount)) / months12.length * 12;
+    if (frais > 30) out.push({ ic: '🏦', title: `${eur0(frais)}/an de frais bancaires et de placement`, text: "Carte, options, commissions… Vérifie ce que couvre chaque frais. Une banque en ligne avec carte gratuite et un contrat d'assurance vie sans frais d'entrée ni frais fixes peuvent faire tomber une bonne partie de ce montant.", gain: frais * 0.6, score: frais * 0.6 });
+  }
+
+  // 3. Cash non suivi
+  const cashAvg = avgCatOver(full, 'cash');
+  if (cashAvg > 40) out.push({ ic: '💵', title: `${eur0(cashAvg)}/mois retirés en liquide`, text: `Soit environ ${eur0(cashAvg * 12)}/an dont tu ne sais pas où ils partent. Note tes dépenses en espèces dans l'appli, ou paye par carte : c'est souvent là que se cachent les petites fuites.`, gain: cashAvg * 12 * 0.2, score: cashAvg * 12 * 0.2 });
+
+  // 4. Catégories en hausse ce mois-ci (comparé à la moyenne) — projection sur le mois entier
+  const dayFrac = Math.min(1, new Date().getDate() / daysInMonth(cm));
+  if (full.length >= 2) {
+    for (const { id, v } of byCategory(txOfMonth(cm), 'expense')) {
+      if (['voyages', 'pret', 'charges', 'frais'].includes(id)) continue;
+      const avg = avgCatOver(full, id);
+      if (avg > 15 && v > avg * 1.3 && v - avg > 20) out.push({ ic: '📈', title: `${cat(id).name} : déjà ${eur0(v)} ce mois-ci`, text: `C'est ${Math.round((v / avg - 1) * 100)} % de plus que ta moyenne (${eur0(avg)}/mois), alors que le mois n'est fait qu'à ${Math.round(dayFrac * 100)} %.`, score: v - avg });
+    }
+  }
+
+  // 5. Courses : potentiel si tu restais au niveau de ton meilleur mois
+  if (full.length >= 3) {
+    const vals = full.map((m) => sum(txOfMonth(m).filter((t) => t.categoryId === 'courses'), (t) => t.amount)).filter((v) => v > 0);
+    if (vals.length >= 3) {
+      const avg = sum(vals) / vals.length; const best = Math.min(...vals);
+      if (avg - best > 25) out.push({ ic: '🛒', title: `Courses : ${eur0(avg)}/mois en moyenne`, text: `Ton mois le plus économe était à ${eur0(best)}. Faire une liste, comparer avec un drive (Leclerc, Lidl) et cuisiner en lot peut te rapprocher de ce niveau.`, gain: (avg - best) * 12 * 0.5, score: (avg - best) * 6 });
+    }
+  }
+
+  // 6. Restos / fast-food
+  const repasAvg = avgCatOver(full, 'repas');
+  if (repasAvg > 30) out.push({ ic: '🍔', title: `Restos & fast-food : ${eur0(repasAvg)}/mois`, text: `Diviser par deux te ferait gagner environ ${eur0(repasAvg * 6)}/an.`, gain: repasAvg * 6, score: repasAvg * 6 });
+
+  // 7. Abonnements
+  const subs = avgCatOver(full, 'abonnements') + avgCatOver(full, 'telephone');
+  if (subs > 15) out.push({ ic: '🎮', title: `Abonnements & téléphone : ${eur0(subs * 12)}/an`, text: "Fais le tri dans ce que tu utilises vraiment. Un forfait mobile à 10 € et un abonnement jeu en pause pendant les périodes chargées, ça compte sur l'année. Attention aussi aux hors forfait.", gain: subs * 12 * 0.25, score: subs * 3 });
+
+  // 8. Paris sportifs
+  const bets = betStats();
+  if (bets.staked > 0 || bets.won > 0) out.push({ ic: '🎲', title: `Paris sportifs : bilan ${signed(bets.net, true)}`, text: `Tu as misé ${eur0(bets.staked)} et récupéré ${eur0(bets.won)} au total.` + (bets.net < 0 ? ' Fixe-toi un plafond mensuel et tiens-le.' : ' Tu es gagnant pour l’instant, mais sur la durée les bookmakers gagnent presque toujours : retire tes gains régulièrement.'), score: bets.net < 0 ? -bets.net : 20 });
+
+  // 9. Placements : espèces qui dorment, épargne de précaution
+  const pc = lastAssetValue('pea-especes');
+  if (pc && pc.value > 500) out.push({ ic: '😴', title: `${eur0(pc.value)} dorment en espèces sur ton PEA`, text: "Des espèces sur un PEA ne rapportent rien. Si elles ne sont pas réservées à un achat prévu, les investir (par exemple sur un ETF monde, en plusieurs fois) les fait travailler. À toi de voir selon ton horizon et ton appétit pour le risque.", gain: pc.value * 0.05, score: pc.value * 0.05 });
+  const la = lastAssetValue('livret-a');
+  const monthlyNeed = Math.max(avgExp - avgTrips, 300); // dépenses courantes, hors voyages
+  if (la && la.value > monthlyNeed * 6 + 1000) {
+    const surplus = la.value - monthlyNeed * 6;
+    out.push({ ic: '🛟', title: 'Ton Livret A dépasse ton épargne de précaution', text: `Avec ${eur0(monthlyNeed)}/mois de dépenses courantes (hors voyages), 6 mois de sécurité représentent environ ${eur0(monthlyNeed * 6)}. Les ${eur0(surplus)} au-dessus pourraient être placés sur un support plus rémunérateur à long terme (PEA, assurance vie).`, gain: surplus * 0.03, score: surplus * 0.03 });
+  } else if (la && la.value < monthlyNeed * 3) {
+    out.push({ ic: '🛟', title: 'Épargne de précaution un peu juste', text: `Ton Livret A (${eur0(la.value)}) couvre moins de 3 mois de dépenses courantes. Garder 3 à 6 mois de côté évite de devoir vendre tes placements au mauvais moment.`, score: 50 });
+  }
+
+  // 10. Patrimoine
+  const wm = wealthMonths();
+  if (wm.length >= 2) {
+    const first = wealthAt(wm[0]); const last = wealthAt(wm[wm.length - 1]);
+    out.push({ ic: last >= first ? '📊' : '📉', title: `Patrimoine : ${signed(last - first, true)} depuis ${monthLabel(wm[0]).toLowerCase()}`, text: `De ${eur0(first)} à ${eur0(last)}. Pense à mettre à jour les valeurs chaque fin de mois pour suivre l'évolution.`, score: 10 });
+  }
+
+  // 11. Voyages
+  if (months12.length) {
+    const trav = sum(months12, (m) => sum(txOfMonth(m).filter((t) => t.categoryId === 'voyages'), (t) => t.amount));
+    const all = sum(months12, (m) => totals(txOfMonth(m)).exp);
+    if (all > 0 && trav / all > 0.2) out.push({ ic: '✈️', title: `Les voyages = ${Math.round(trav / all * 100)} % de tes dépenses`, text: `${eur0(trav)} sur ${eur0(all)} sur la période. C'est un choix, pas forcément un problème : l'important est de les budgétiser à l'avance dans l'onglet Voyages.`, score: 15 });
+  }
+
+  // 12. Projection fin de mois
+  const ct = totals(txOfMonth(cm));
+  if (ct.exp > 0 && dayFrac < 1) {
+    const fixedIds = ['pret', 'charges', 'frais', 'voyages'];
+    const fixed = sum(txOfMonth(cm).filter((t) => fixedIds.includes(t.categoryId)), (t) => t.amount);
+    const variable = ct.exp - fixed;
+    const proj = fixed + variable / dayFrac;
+    out.push({ ic: '🔮', title: `Projection fin ${MONTHS[+cm.slice(5) - 1]} : ${eur0(proj)} de dépenses`, text: `Au rythme actuel, ton solde du mois serait d'environ ${signed(ct.inc - proj, true)}.`, score: 30 });
+  }
+
+  return out.sort((a, b) => (b.score || 0) - (a.score || 0));
+}
+function betStats() {
+  const staked = sum(S.transactions.filter((t) => t.categoryId === 'paris'), (t) => t.amount);
+  const won = sum(S.transactions.filter((t) => t.categoryId === 'gains-paris'), (t) => t.amount);
+  return { staked: round2(staked), won: round2(won), net: round2(won - staked) };
+}
+
+/* ============================== Graphiques (SVG) ============================== */
+function barChartIncExp(months) {
+  const data = months.map((m) => ({ m, ...totals(txOfMonth(m)) }));
+  const W = 340, H = 180, pl = 8, pr = 8, pt = 10, pb = 24;
+  const max = Math.max(1, ...data.map((d) => Math.max(d.inc, d.exp)));
+  const step = (W - pl - pr) / data.length; const bw = Math.min(16, step / 2 - 3);
+  const y = (v) => pt + (H - pt - pb) * (1 - v / max);
+  const gl = niceTicks(max, 3);
+  let s = `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Revenus et dépenses par mois">`;
+  for (const g of gl) s += `<line class="grid" x1="${pl}" x2="${W - pr}" y1="${y(g)}" y2="${y(g)}"/><text x="${W - pr}" y="${y(g) - 3}" text-anchor="end">${eur0(g)}</text>`;
+  data.forEach((d, i) => {
+    const cx = pl + step * i + step / 2;
+    const tip = `${monthLabel(d.m)}\nRevenus : ${eur(d.inc)}\nDépenses : ${eur(d.exp)}\nSolde : ${signed(d.net)}`;
+    s += `<rect x="${cx - step / 2}" y="${pt}" width="${step}" height="${H - pt - pb}" fill="transparent" data-tip="${esc(tip)}"/>`;
+    s += barPath(cx - bw - 1, y(d.inc), bw, H - pb - y(d.inc), 'var(--series-1)', tip);
+    s += barPath(cx + 1, y(d.exp), bw, H - pb - y(d.exp), 'var(--series-2)', tip);
+    s += `<text x="${cx}" y="${H - 7}" text-anchor="middle">${monthShort(d.m)}</text>`;
+  });
+  s += `<line class="base" x1="${pl}" x2="${W - pr}" y1="${H - pb}" y2="${H - pb}"/></svg>`;
+  return `<div class="legend"><span><i style="background:var(--series-1)"></i>Revenus</span><span><i style="background:var(--series-2)"></i>Dépenses</span></div>` + s;
+}
+function barPath(x, y, w, h, fill, tip) {
+  if (h <= 0.5) return '';
+  const r = Math.min(4, w / 2, h);
+  return `<path d="M${x},${y + h} V${y + r} Q${x},${y} ${x + r},${y} H${x + w - r} Q${x + w},${y} ${x + w},${y + r} V${y + h} Z" fill="${fill}" data-tip="${esc(tip)}"/>`;
+}
+function niceTicks(max, n) {
+  const raw = max / n; const mag = Math.pow(10, Math.floor(Math.log10(raw))); const f = raw / mag;
+  const st = (f < 1.5 ? 1 : f < 3 ? 2 : f < 7 ? 5 : 10) * mag;
+  const out = []; for (let v = st; v <= max * 1.001; v += st) out.push(v); return out;
+}
+function lineChart(points, label) {
+  // points: [{x: label, v: number, tip}]
+  const W = 340, H = 170, pl = 8, pr = 8, pt = 14, pb = 24;
+  if (points.length < 2) return '<p class="muted small">Ajoute au moins deux mois de valeurs pour voir la courbe.</p>';
+  const vs = points.map((p) => p.v); let min = Math.min(...vs), max = Math.max(...vs);
+  const padV = (max - min) * 0.15 || max * 0.05 || 1; min -= padV; max += padV;
+  const x = (i) => pl + (W - pl - pr) * (i / (points.length - 1));
+  const y = (v) => pt + (H - pt - pb) * (1 - (v - min) / (max - min));
+  let d = points.map((p, i) => (i ? 'L' : 'M') + x(i).toFixed(1) + ',' + y(p.v).toFixed(1)).join(' ');
+  let s = `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(label)}">`;
+  s += `<line class="base" x1="${pl}" x2="${W - pr}" y1="${H - pb}" y2="${H - pb}"/>`;
+  s += `<path d="${d}" fill="none" stroke="var(--series-1)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
+  points.forEach((p, i) => {
+    s += `<circle cx="${x(i)}" cy="${y(p.v)}" r="4" fill="var(--series-1)" stroke="var(--surface)" stroke-width="2"/>`;
+    s += `<rect x="${x(i) - (W / points.length) / 2}" y="0" width="${W / points.length}" height="${H}" fill="transparent" data-tip="${esc(p.tip)}"/>`;
+    if (i === 0 || i === points.length - 1 || points.length <= 7) s += `<text x="${x(i)}" y="${H - 7}" text-anchor="${i === 0 ? 'start' : i === points.length - 1 ? 'end' : 'middle'}">${esc(p.x)}</text>`;
+  });
+  const last = points[points.length - 1];
+  s += `<text x="${x(points.length - 1)}" y="${y(last.v) - 9}" text-anchor="end" style="fill:var(--text);font-weight:600">${eur0(last.v)}</text>`;
+  return s + '</svg>';
+}
+
+/* ============================== Interface : bases ============================== */
+const view = () => $('#view');
+function setTitle(t, back) {
+  $('#title').textContent = t;
+  $('#backBtn').hidden = !back;
+  $('#backBtn').onclick = () => { if (typeof back === 'string') location.hash = back; else history.back(); };
+  $('#topRight').innerHTML = '';
+}
+let toastTimer;
+function toast(msg) { const t = $('#toast'); t.textContent = msg; t.hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => (t.hidden = true), 2600); }
+
+function openSheet(html, onMount) {
+  const sh = $('#sheet');
+  sh.innerHTML = '<div class="grab"></div>' + html;
+  sh.hidden = false; $('#sheetBackdrop').hidden = false;
+  document.body.style.overflow = 'hidden';
+  if (onMount) onMount(sh);
+}
+function closeSheet() { $('#sheet').hidden = true; $('#sheetBackdrop').hidden = true; $('#sheet').innerHTML = ''; document.body.style.overflow = ''; }
+function confirmSheet(title, text, okLabel, onOk, danger = true) {
+  openSheet(`<div class="sheet-head"><h3>${esc(title)}</h3></div><p class="muted">${text}</p>
+    <div class="btn-row"><button class="btn" data-a="no">Annuler</button><button class="btn ${danger ? 'primary' : 'primary'}" data-a="ok" style="${danger ? 'background:var(--bad)' : ''}">${esc(okLabel)}</button></div>`, (sh) => {
+    sh.querySelector('[data-a=no]').onclick = closeSheet;
+    sh.querySelector('[data-a=ok]').onclick = async () => { closeSheet(); await onOk(); };
+  });
+}
+
+function monthNav(mk, key) {
+  const next = addMonths(mk, 1);
+  return `<div class="month-nav"><button data-mnav="-1" aria-label="Mois précédent">‹</button><span class="m">${monthLabel(mk)}</span><button data-mnav="1" aria-label="Mois suivant" ${next > curMonth() ? 'disabled style="opacity:.3"' : ''}>›</button></div>`;
+}
+function bindMonthNav(key) {
+  $$('[data-mnav]').forEach((b) => (b.onclick = () => { const n = addMonths(UI[key], +b.dataset.mnav); if (n > curMonth()) return; UI[key] = n; render(); }));
+}
+
+function txRow(t) {
+  const c = cat(t.categoryId); const ty = c.type;
+  const amt = ty === 'income' ? `<span class="amt pos">+${eur(t.amount)}</span>` : ty === 'transfer' ? `<span class="amt muted">${eur(t.amount)}</span>` : `<span class="amt">−${eur(t.amount)}</span>`;
+  const trip = t.tripId ? S.trips.find((x) => x.id === t.tripId) : null;
+  const sub = [c.name, trip ? '✈️ ' + trip.name : '', t.source === 'recurring' ? '🔁' : ''].filter(Boolean).join(' · ');
+  return `<li class="row" data-tx="${t.id}"><span class="emoji">${c.icon}</span><span class="main"><div class="t1">${esc(t.label || c.name)}</div><div class="t2">${esc(sub)}</div></span>${amt}</li>`;
+}
+function bindTxRows(root = document) { $$('[data-tx]', root).forEach((el) => (el.onclick = () => openTxSheet(S.transactions.find((t) => t.id === el.dataset.tx)))); }
+
+/* ============================== Saisie d'une opération ============================== */
+function usageOrder(type) {
+  const since = toISO(new Date(Date.now() - 120 * 86400000));
+  const count = {};
+  for (const t of S.transactions) if (t.date >= since && t.source !== 'recurring') count[t.categoryId] = (count[t.categoryId] || 0) + 1;
+  return catsOf(type).slice().sort((a, b) => (count[b.id] || 0) - (count[a.id] || 0));
+}
+function openTxSheet(tx, preset = {}) {
+  const editing = !!tx;
+  const st = {
+    type: editing ? txType(tx) : preset.type || 'expense',
+    amount: editing ? String(tx.amount).replace('.', ',') : '',
+    categoryId: editing ? tx.categoryId : preset.categoryId || null,
+    label: editing ? tx.label : '',
+    date: editing ? tx.date : todayISO(),
+    tripId: editing ? tx.tripId || '' : preset.tripId || '',
+    note: editing ? tx.note || '' : '',
+  };
+  const labels = [...new Set(S.transactions.slice(-400).map((t) => t.label).filter(Boolean))].slice(-150);
+
+  const draw = () => {
+    const cats = usageOrder(st.type);
+    if (st.categoryId && cat(st.categoryId).type !== st.type) st.categoryId = null;
+    const trips = S.trips.filter((t) => !t.archived || t.id === st.tripId);
+    openSheet(`
+      <div class="sheet-head"><button data-a="cancel">Annuler</button><h3>${editing ? 'Modifier' : 'Nouvelle opération'}</h3><button data-a="save">OK</button></div>
+      <div class="seg" role="tablist">
+        <button data-type="expense" class="${st.type === 'expense' ? 'on' : ''}">Dépense</button>
+        <button data-type="income" class="${st.type === 'income' ? 'on' : ''}">Revenu</button>
+        <button data-type="transfer" class="${st.type === 'transfer' ? 'on' : ''}">Épargne</button>
+      </div>
+      <div class="amount-wrap"><input class="amount-input" id="fAmount" inputmode="decimal" placeholder="0,00" value="${esc(st.amount)}" autocomplete="off" aria-label="Montant"><span class="cur">€</span></div>
+      <div class="chips" id="fCats">${cats.map((c) => `<button class="chip ${c.id === st.categoryId ? 'on' : ''}" data-cat="${c.id}"><span class="e">${c.icon}</span>${esc(c.name)}</button>`).join('')}</div>
+      <label class="field"><span>Description</span><input class="input" id="fLabel" list="fLabels" value="${esc(st.label)}" placeholder="Ex. Carrefour, KFC, cadeau…" autocomplete="off"></label>
+      <datalist id="fLabels">${labels.map((l) => `<option value="${esc(l)}">`).join('')}</datalist>
+      <div class="inline-fields">
+        <label class="field"><span>Date</span><input class="input" type="date" id="fDate" value="${st.date}"></label>
+        ${st.type === 'expense' && trips.length ? `<label class="field"><span>Voyage</span><select class="input" id="fTrip"><option value="">Aucun</option>${trips.map((t) => `<option value="${t.id}" ${t.id === st.tripId ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</select></label>` : ''}
+      </div>
+      <label class="field"><span>Note (facultatif)</span><input class="input" id="fNote" value="${esc(st.note)}"></label>
+      <button class="btn primary block" data-a="save">${editing ? 'Enregistrer' : 'Ajouter'}</button>
+      ${editing ? '<button class="btn danger block" data-a="del" style="margin-top:8px">Supprimer cette opération</button>' : ''}
+    `, (sh) => {
+      const amountEl = $('#fAmount', sh);
+      const sync = () => { st.amount = amountEl.value; st.label = $('#fLabel', sh).value; st.date = $('#fDate', sh).value; st.note = $('#fNote', sh).value; const tr = $('#fTrip', sh); if (tr) st.tripId = tr.value; };
+      $$('[data-type]', sh).forEach((b) => (b.onclick = () => { sync(); st.type = b.dataset.type; draw(); }));
+      $$('[data-cat]', sh).forEach((b) => (b.onclick = () => { st.categoryId = b.dataset.cat; $$('[data-cat]', sh).forEach((x) => x.classList.toggle('on', x === b)); if (st.categoryId === 'voyages' && $('#fTrip', sh) && !$('#fTrip', sh).value && S.trips.length) $('#fTrip', sh).focus(); }));
+      $('#fLabel', sh).addEventListener('change', () => {
+        const l = normalize($('#fLabel', sh).value); if (!l || st.categoryId) return;
+        const prev = S.transactions.slice().reverse().find((t) => normalize(t.label) === l && txType(t) === st.type);
+        const guess = prev ? prev.categoryId : null;
+        if (guess) { st.categoryId = guess; $$('[data-cat]', sh).forEach((x) => x.classList.toggle('on', x.dataset.cat === guess)); }
+      });
+      $('[data-a=cancel]', sh).onclick = closeSheet;
+      $$('[data-a=save]', sh).forEach((b) => (b.onclick = async () => {
+        sync();
+        const amount = parseAmount(st.amount);
+        if (!amount || amount <= 0) { toast('Indique un montant'); amountEl.focus(); return; }
+        if (!st.categoryId) { toast('Choisis une catégorie'); return; }
+        if (!st.date) { toast('Indique une date'); return; }
+        const data = { amount: round2(amount), categoryId: st.categoryId, label: st.label.trim(), date: st.date, note: st.note.trim(), tripId: st.type === 'expense' ? st.tripId || undefined : undefined };
+        if (editing) Object.assign(tx, data); else S.transactions.push({ id: uid(), source: 'manual', ...data });
+        await save(); closeSheet(); render(); toast(editing ? 'Modifié' : 'Ajouté ✓');
+      }));
+      if (editing) $('[data-a=del]', sh).onclick = () => confirmSheet('Supprimer ?', 'Cette opération sera supprimée définitivement.', 'Supprimer', async () => { S.transactions = S.transactions.filter((t) => t !== tx); await save(); render(); toast('Supprimé'); });
+      if (!editing) setTimeout(() => amountEl.focus(), 250);
+    });
+  };
+  draw();
+}
+
+/* ============================== Vues ============================== */
+const ROUTES = {};
+
+ROUTES.home = () => {
+  setTitle('Mon Budget');
+  const cm = curMonth(); const txs = txOfMonth(cm); const t = totals(txs);
+  if (!S.transactions.length && !S.snapshots.length) {
+    view().innerHTML = `<div class="empty"><div class="big">👋</div><h2>Bienvenue !</h2><p>Commence par ajouter une dépense avec le bouton <b>+</b>, importer ton relevé bancaire, ou restaurer une sauvegarde.</p>
+      <div class="btn-row" style="flex-direction:column"><a class="btn primary" href="#/import">Importer un relevé CSV</a><a class="btn" href="#/settings">Restaurer une sauvegarde</a></div></div>`;
+    return;
+  }
+  const spentPct = t.inc > 0 ? Math.min(100, (t.exp / t.inc) * 100) : 0;
+  const top = byCategory(txs, 'expense').slice(0, 5); const topMax = top.length ? top[0].v : 1;
+  const wm = wealthMonths(); const wLast = wm.length ? wealthAt(wm[wm.length - 1]) : 0; const wPrev = wm.length > 1 ? wealthAt(wm[wm.length - 2]) : null;
+  const ins = computeInsights().slice(0, 2);
+  const recent = [...S.transactions].sort((a, b) => b.date.localeCompare(a.date) || 0).slice(0, 5);
+  const needBackup = S.transactions.length > 5 && (!S.settings.lastBackup || (Date.now() - new Date(S.settings.lastBackup).getTime()) > 30 * 86400000);
+  const day = new Date().getDate(); const dim = daysInMonth(cm);
+
+  view().innerHTML = `
+    ${needBackup ? `<div class="banner"><span>💾</span><span style="flex:1">Tes données ne sont que sur ce téléphone. Fais une sauvegarde de temps en temps.</span><button class="btn small" id="bkp">Sauvegarder</button></div>` : ''}
+    <div class="card">
+      <h2><span>${monthLabel(cm)}</span><a href="#/recap">Détail ›</a></h2>
+      <div class="muted small">Solde du mois</div>
+      <div class="hero ${t.net >= 0 ? 'pos' : 'neg'}">${signed(t.net)}</div>
+      <div class="progress ${t.exp > t.inc ? 'over' : ''}"><span style="width:${spentPct}%"></span></div>
+      <div class="muted small" style="margin-top:4px">${t.inc > 0 ? Math.round((t.exp / t.inc) * 100) + ' % de tes revenus dépensés' : ''} · jour ${day}/${dim}</div>
+      <div class="stats">
+        <div class="stat"><div class="label">Revenus</div><div class="value">${eur0(t.inc)}</div></div>
+        <div class="stat"><div class="label">Dépenses</div><div class="value">${eur0(t.exp)}</div></div>
+        <div class="stat"><div class="label">Épargné</div><div class="value">${eur0(t.tr)}</div></div>
+      </div>
+    </div>
+    ${top.length ? `<div class="card"><h2><span>Où part ton argent ce mois-ci</span><a href="#/recap">Tout ›</a></h2>
+      ${top.map((c) => `<div class="cbar" data-cat-link="${c.id}"><div class="top"><span class="name">${cat(c.id).icon} ${esc(cat(c.id).name)}</span><span class="num">${eur(c.v)}</span></div><div class="bar"><span style="width:${(c.v / topMax) * 100}%"></span></div></div>`).join('')}
+    </div>` : ''}
+    ${wm.length ? `<a class="card" href="#/wealth" style="display:block;color:inherit">
+      <h2><span>Patrimoine</span><span class="chev">›</span></h2>
+      <div class="hero small">${eur0(wLast)}</div>
+      <div class="small ${wPrev != null && wLast - wPrev >= 0 ? 'pos' : 'neg'}">${wPrev != null ? signed(wLast - wPrev, true) + ' vs ' + monthLabel(wm[wm.length - 2]).toLowerCase() : ''}</div>
+      <div class="muted small">Valeurs à fin ${monthLabel(wm[wm.length - 1]).toLowerCase()}${wm[wm.length - 1] < addMonths(cm, -1) ? ' · pense à les mettre à jour' : ''}</div>
+    </a>` : ''}
+    ${ins.length ? `<div class="card"><h2><span>💡 Conseils</span><a href="#/insights">Tous ›</a></h2>${ins.map(insightHTML).join('')}</div>` : ''}
+    <div class="card"><h2><span>Dernières opérations</span><a href="#/ops">Tout ›</a></h2><ul class="list">${recent.map(txRow).join('')}</ul></div>
+  `;
+  bindTxRows();
+  $$('[data-cat-link]').forEach((el) => (el.onclick = () => { UI.month = cm; UI.catFilter = el.dataset.catLink; location.hash = '#/ops'; }));
+  const b = $('#bkp'); if (b) b.onclick = exportJSON;
+};
+
+function insightHTML(i) {
+  return `<div class="insight"><div class="ic">${i.ic}</div><div><div class="title">${esc(i.title)}</div><div class="text">${esc(i.text)}</div>${i.gain > 5 ? `<span class="gain">Jusqu'à ~${eur0(i.gain)}/an</span>` : ''}</div></div>`;
+}
+
+ROUTES.ops = () => {
+  setTitle('Opérations');
+  const mk = UI.month;
+  let txs = txOfMonth(mk);
+  const q = normalize(UI.search);
+  if (q) txs = S.transactions.filter((t) => normalize(t.label + ' ' + cat(t.categoryId).name + ' ' + (t.note || '')).includes(q));
+  if (UI.catFilter) txs = txs.filter((t) => t.categoryId === UI.catFilter);
+  txs.sort((a, b) => b.date.localeCompare(a.date));
+  const groups = {};
+  for (const t of txs) (groups[t.date] = groups[t.date] || []).push(t);
+  const tt = totals(txs);
+  view().innerHTML = `
+    ${q ? '' : monthNav(mk)}
+    <input class="input" type="search" id="search" placeholder="🔍 Rechercher dans toutes les opérations" value="${esc(UI.search)}">
+    ${UI.catFilter ? `<div style="margin-top:8px"><button class="btn small" id="clearCat">${cat(UI.catFilter).icon} ${esc(cat(UI.catFilter).name)} ✕</button></div>` : ''}
+    <div class="muted small" style="margin:10px 4px 0">${txs.length} opération${txs.length > 1 ? 's' : ''} · ${tt.inc ? '+' + eur0(tt.inc) + ' · ' : ''}−${eur0(tt.exp)}</div>
+    ${txs.length ? Object.keys(groups).map((d) => `<div class="day-head"><span>${dayLabel(d)}</span><span class="num">${(() => { const x = totals(groups[d]); return x.exp ? '−' + eur(x.exp) : ''; })()}</span></div><div class="card" style="margin:4px 0;padding:4px 16px"><ul class="list">${groups[d].map(txRow).join('')}</ul></div>`).join('') : `<div class="empty"><div class="big">🗒️</div><p>Aucune opération ${q ? 'trouvée' : 'ce mois-ci'}.</p></div>`}
+  `;
+  bindMonthNav('month');
+  bindTxRows();
+  const s = $('#search');
+  s.oninput = () => { UI.search = s.value; clearTimeout(s._t); s._t = setTimeout(() => { render(); const n = $('#search'); n.focus(); n.setSelectionRange(n.value.length, n.value.length); }, 250); };
+  const cc = $('#clearCat'); if (cc) cc.onclick = () => { UI.catFilter = ''; render(); };
+};
+
+ROUTES.recap = () => {
+  setTitle('Récap mensuel');
+  const mk = UI.recapMonth; const txs = txOfMonth(mk); const t = totals(txs);
+  const prev = prevMonths(mk, 3);
+  const exp = byCategory(txs, 'expense'); const inc = byCategory(txs, 'income');
+  const maxE = exp.length ? exp[0].v : 1; const maxI = inc.length ? inc[0].v : 1;
+  const months6 = monthsBetween(addMonths(mk, -5), mk).filter((m) => m >= firstMonth());
+  const catBar = (c, max, type) => {
+    const k = cat(c.id); const avg = avgCatOver(prev, c.id); const budget = type === 'expense' ? k.budget || 0 : 0;
+    const over = budget && c.v > budget;
+    const delta = avg > 0 ? (c.v - avg) / avg : null;
+    const share = (type === 'expense' ? t.exp : t.inc) || 1;
+    return `<div class="cbar" data-cat-link="${c.id}"><div class="top"><span class="name">${k.icon} ${esc(k.name)}</span><span class="num"><b>${eur(c.v)}</b></span></div>
+      <div class="bar ${over ? 'over' : ''}"><span style="width:${budget ? Math.min(100, (c.v / budget) * 100) : (c.v / max) * 100}%"></span></div>
+      <div class="sub"><span>${Math.round((c.v / share) * 100)} %${budget ? ' · budget ' + eur0(budget) + (over ? ' ⚠️ dépassé' : '') : ''}</span><span>${delta != null && type === 'expense' ? (delta > 0.1 ? '↑ ' : delta < -0.1 ? '↓ ' : '≈ ') + 'moy. ' + eur0(avg) : ''}</span></div></div>`;
+  };
+  view().innerHTML = `
+    ${monthNav(mk)}
+    <div class="card">
+      <div class="stats" style="margin-top:0">
+        <div class="stat"><div class="label">Revenus</div><div class="value">${eur0(t.inc)}</div></div>
+        <div class="stat"><div class="label">Dépenses</div><div class="value">${eur0(t.exp)}</div></div>
+        <div class="stat"><div class="label">Solde</div><div class="value ${t.net >= 0 ? 'pos' : 'neg'}">${signed(t.net, true)}</div></div>
+      </div>
+      ${t.tr ? `<div class="muted small" style="margin-top:8px">🔁 ${eur(t.tr)} de virements internes / épargne (non comptés comme dépenses)</div>` : ''}
+    </div>
+    <div class="section-title">Dépenses par catégorie</div>
+    <div class="card">${exp.length ? exp.map((c) => catBar(c, maxE, 'expense')).join('') : '<p class="muted">Aucune dépense ce mois-ci.</p>'}
+      ${prev.length ? `<p class="muted small" style="margin:8px 0 0">↑ ↓ comparé à ta moyenne des ${prev.length} mois précédents.</p>` : ''}</div>
+    <div class="section-title">Revenus par source</div>
+    <div class="card">${inc.length ? inc.map((c) => catBar(c, maxI, 'income')).join('') : '<p class="muted">Aucun revenu ce mois-ci.</p>'}</div>
+    ${months6.length > 1 ? `<div class="section-title">Évolution</div><div class="card">${barChartIncExp(months6)}</div>` : ''}
+    <div class="section-title">Tableau des 12 derniers mois</div>
+    <div class="card">${yearTable(mk)}</div>
+  `;
+  bindMonthNav('recapMonth');
+  $$('[data-cat-link]').forEach((el) => (el.onclick = () => { UI.month = mk; UI.catFilter = el.dataset.catLink; UI.search = ''; location.hash = '#/ops'; }));
+};
+
+function yearTable(mk) {
+  const months = monthsBetween(addMonths(mk, -11), mk).filter((m) => m >= firstMonth());
+  const rows = catsOf('expense').map((c) => ({ c, vals: months.map((m) => round2(sum(txOfMonth(m).filter((t) => t.categoryId === c.id), (t) => t.amount))) })).filter((r) => r.vals.some((v) => v > 0));
+  rows.sort((a, b) => sum(b.vals) - sum(a.vals));
+  const max = Math.max(1, ...rows.flatMap((r) => r.vals));
+  const shade = (v) => { if (!v) return ''; const k = Math.min(4, Math.floor((v / max) * 5)); return `background:color-mix(in srgb, var(--seq-2) ${8 + k * 14}%, transparent)`; };
+  const totE = months.map((m) => totals(txOfMonth(m)).exp); const totI = months.map((m) => totals(txOfMonth(m)).inc);
+  return `<div class="table-wrap"><table class="grid-table"><thead><tr><th>Catégorie</th>${months.map((m) => `<th>${monthShort(m)}</th>`).join('')}<th>Moy.</th></tr></thead><tbody>
+    ${rows.map((r) => `<tr><td>${r.c.icon} ${esc(r.c.name)}</td>${r.vals.map((v) => `<td style="${shade(v)}">${v ? Math.round(v) : '·'}</td>`).join('')}<td><b>${Math.round(sum(r.vals) / months.length)}</b></td></tr>`).join('')}
+    </tbody><tfoot><tr><td>Total dépenses</td>${totE.map((v) => `<td>${Math.round(v)}</td>`).join('')}<td>${Math.round(sum(totE) / months.length)}</td></tr>
+    <tr><td>Total revenus</td>${totI.map((v) => `<td>${Math.round(v)}</td>`).join('')}<td>${Math.round(sum(totI) / months.length)}</td></tr>
+    <tr><td>Solde</td>${months.map((m, i) => `<td class="${totI[i] - totE[i] >= 0 ? 'pos' : 'neg'}">${Math.round(totI[i] - totE[i])}</td>`).join('')}<td>${Math.round((sum(totI) - sum(totE)) / months.length)}</td></tr></tfoot></table></div>
+    <p class="muted small" style="margin:8px 0 0">Montants en euros, arrondis. Fais défiler le tableau horizontalement.</p>`;
+}
+
+ROUTES.more = () => {
+  setTitle('Plus');
+  const items = [
+    ['#/trips', '✈️', 'Voyages', 'Budgets et coûts de chaque voyage'],
+    ['#/wealth', '📈', 'Patrimoine & placements', 'Livret A, PEA, assurance vie…'],
+    ['#/insights', '💡', 'Analyses & conseils', 'Où économiser, comment mieux placer'],
+    ['#/bets', '🎲', 'Paris sportifs', 'Bilan mises / gains'],
+    ['#/import', '📥', 'Importer un relevé bancaire', 'Fichier CSV Société Générale'],
+    ['#/recurring', '🔁', 'Opérations récurrentes', 'Argent des parents, prêt, frais…'],
+    ['#/categories', '🏷️', 'Catégories & budgets', 'Modifier, ajouter, fixer des plafonds'],
+    ['#/settings', '⚙️', 'Sauvegarde & réglages', 'Exporter, restaurer, envoyer à Claude'],
+  ];
+  view().innerHTML = `<div class="card menu" style="padding:4px 16px"><ul class="list">${items.map(([h, i, t, s]) => `<li class="row" onclick="location.hash='${h}'"><span class="emoji">${i}</span><span class="main"><div class="t1">${t}</div><div class="t2">${s}</div></span><span class="chev">›</span></li>`).join('')}</ul></div>
+    <p class="muted small" style="text-align:center">Mon Budget v${APP_VERSION} · données stockées uniquement sur cet appareil</p>`;
+};
+
+/* ---------- Voyages ---------- */
+function tripStats(trip) {
+  const planned = round2(sum(trip.items || [], (i) => i.amount));
+  const paid = round2(sum(S.transactions.filter((t) => t.tripId === trip.id), (t) => t.amount));
+  return { planned, paid, remaining: round2(Math.max(0, planned - paid)) };
+}
+ROUTES.trips = () => {
+  setTitle('Voyages', '#/more');
+  $('#topRight').innerHTML = '<button class="btn small primary" id="newTrip">+ Voyage</button>';
+  $('#newTrip').onclick = () => editTripSheet();
+  const trips = [...S.trips].sort((a, b) => (b.start || '9999').localeCompare(a.start || '9999'));
+  view().innerHTML = trips.length ? trips.map((tr) => {
+    const s = tripStats(tr); const p = s.planned ? Math.min(100, (s.paid / s.planned) * 100) : 0;
+    return `<a class="card" href="#/trip/${tr.id}" style="display:block;color:inherit"><h2><span style="color:var(--text);font-size:17px">✈️ ${esc(tr.name)}</span><span class="chev">›</span></h2>
+      <div class="muted small">${tr.start ? shortDate(tr.start) + (tr.end ? ' → ' + shortDate(tr.end) : '') : 'Dates à définir'}</div>
+      <div class="stats"><div class="stat"><div class="label">Budget</div><div class="value">${eur0(s.planned)}</div></div><div class="stat"><div class="label">Payé</div><div class="value">${eur0(s.paid)}</div></div><div class="stat"><div class="label">Reste</div><div class="value">${eur0(s.remaining)}</div></div></div>
+      <div class="progress ${s.paid > s.planned && s.planned ? 'over' : ''}"><span style="width:${p}%"></span></div></a>`;
+  }).join('') : `<div class="empty"><div class="big">🧳</div><p>Crée un voyage pour budgétiser tes vols, hôtels et activités, puis rattache tes paiements à ce voyage.</p></div>`;
+};
+function editTripSheet(trip) {
+  const ed = !!trip;
+  openSheet(`<div class="sheet-head"><button data-a="x">Annuler</button><h3>${ed ? 'Modifier le voyage' : 'Nouveau voyage'}</h3><span style="width:50px"></span></div>
+    <label class="field"><span>Nom</span><input class="input" id="tName" value="${esc(trip ? trip.name : '')}" placeholder="Ex. Japon 2027"></label>
+    <div class="inline-fields"><label class="field"><span>Départ</span><input class="input" type="date" id="tStart" value="${trip ? trip.start || '' : ''}"></label>
+    <label class="field"><span>Retour</span><input class="input" type="date" id="tEnd" value="${trip ? trip.end || '' : ''}"></label></div>
+    <button class="btn primary block" data-a="ok">${ed ? 'Enregistrer' : 'Créer'}</button>
+    ${ed ? '<button class="btn danger block" data-a="del" style="margin-top:8px">Supprimer le voyage</button>' : ''}`, (sh) => {
+    $('[data-a=x]', sh).onclick = closeSheet;
+    $('[data-a=ok]', sh).onclick = async () => {
+      const name = $('#tName', sh).value.trim(); if (!name) return toast('Donne un nom au voyage');
+      const data = { name, start: $('#tStart', sh).value || null, end: $('#tEnd', sh).value || null };
+      if (ed) Object.assign(trip, data); else { trip = { id: uid(), items: [], ...data }; S.trips.push(trip); }
+      await save(); closeSheet(); location.hash = '#/trip/' + trip.id; render();
+    };
+    if (ed) $('[data-a=del]', sh).onclick = () => confirmSheet('Supprimer le voyage ?', 'Le budget du voyage sera supprimé. Les paiements restent dans tes opérations.', 'Supprimer', async () => { S.trips = S.trips.filter((x) => x !== trip); S.transactions.forEach((t) => { if (t.tripId === trip.id) delete t.tripId; }); await save(); location.hash = '#/trips'; });
+  });
+}
+ROUTES.trip = (id) => {
+  const trip = S.trips.find((t) => t.id === id);
+  if (!trip) { location.hash = '#/trips'; return; }
+  setTitle(trip.name, '#/trips');
+  $('#topRight').innerHTML = '<button class="btn small" id="editTrip">Modifier</button>';
+  $('#editTrip').onclick = () => editTripSheet(trip);
+  const s = tripStats(trip);
+  const pays = S.transactions.filter((t) => t.tripId === trip.id).sort((a, b) => b.date.localeCompare(a.date));
+  const groups = TRIP_CATS.map((c) => ({ c, items: (trip.items || []).filter((i) => (i.cat || 'autre') === c.id) })).filter((g) => g.items.length);
+  view().innerHTML = `
+    <div class="card"><div class="muted small">${trip.start ? shortDate(trip.start) + (trip.end ? ' → ' + shortDate(trip.end) : '') : 'Dates à définir'}</div>
+      <div class="stats"><div class="stat"><div class="label">Budget prévu</div><div class="value">${eur0(s.planned)}</div></div><div class="stat"><div class="label">Déjà payé</div><div class="value">${eur0(s.paid)}</div></div><div class="stat"><div class="label">Reste à payer</div><div class="value">${eur0(s.remaining)}</div></div></div>
+      ${s.paid > s.planned && s.planned ? `<p class="small neg" style="margin:8px 0 0">⚠️ Dépassement de ${eur0(s.paid - s.planned)} par rapport au budget.</p>` : ''}
+      <div class="btn-row"><button class="btn small" id="addItem">+ Poste de budget</button><button class="btn small primary" id="addPay">+ Paiement</button></div></div>
+    <div class="section-title">Budget par poste</div>
+    ${groups.length ? groups.map((g) => `<div class="card" style="padding:8px 16px"><h2 style="margin:6px 0"><span>${g.c.icon} ${g.c.name}</span><span class="num">${eur(sum(g.items, (i) => i.amount))}</span></h2><ul class="list">
+      ${g.items.map((i) => `<li class="row" data-item="${i.id}"><span class="main"><div class="t1">${esc(i.label)}</div>${i.note ? `<div class="t2">${esc(i.note)}</div>` : ''}</span><span class="amt">${eur(i.amount)}</span></li>`).join('')}</ul></div>`).join('') : '<div class="card"><p class="muted" style="margin:0">Ajoute les postes prévus (vols, hôtels, activités…) pour connaître le coût total.</p></div>'}
+    <div class="section-title">Paiements rattachés (${pays.length})</div>
+    <div class="card" style="padding:4px 16px">${pays.length ? `<ul class="list">${pays.map(txRow).join('')}</ul>` : '<p class="muted">Quand tu ajoutes une dépense, choisis ce voyage dans le champ « Voyage ». Elle est déduite de ton compte comme une dépense normale et comptée ici.</p>'}</div>`;
+  bindTxRows();
+  $('#addPay').onclick = () => openTxSheet(null, { type: 'expense', categoryId: 'voyages', tripId: trip.id });
+  $('#addItem').onclick = () => itemSheet(trip);
+  $$('[data-item]').forEach((el) => (el.onclick = () => itemSheet(trip, trip.items.find((i) => i.id === el.dataset.item))));
+};
+function itemSheet(trip, item) {
+  const ed = !!item;
+  openSheet(`<div class="sheet-head"><button data-a="x">Annuler</button><h3>${ed ? 'Modifier le poste' : 'Nouveau poste'}</h3><span style="width:50px"></span></div>
+    <label class="field"><span>Poste</span><select class="input" id="iCat">${TRIP_CATS.map((c) => `<option value="${c.id}" ${item && item.cat === c.id ? 'selected' : ''}>${c.icon} ${c.name}</option>`).join('')}</select></label>
+    <label class="field"><span>Description</span><input class="input" id="iLabel" value="${esc(item ? item.label : '')}" placeholder="Ex. Vol Paris → Tokyo"></label>
+    <label class="field"><span>Montant prévu (€)</span><input class="input" id="iAmt" inputmode="decimal" value="${item ? String(item.amount).replace('.', ',') : ''}"></label>
+    <label class="field"><span>Note</span><input class="input" id="iNote" value="${esc(item ? item.note || '' : '')}" placeholder="Remboursable jusqu'au…, payé le…"></label>
+    <button class="btn primary block" data-a="ok">${ed ? 'Enregistrer' : 'Ajouter'}</button>
+    ${ed ? '<button class="btn danger block" data-a="del" style="margin-top:8px">Supprimer</button>' : ''}`, (sh) => {
+    $('[data-a=x]', sh).onclick = closeSheet;
+    $('[data-a=ok]', sh).onclick = async () => {
+      const amount = parseAmount($('#iAmt', sh).value); const label = $('#iLabel', sh).value.trim();
+      if (!label) return toast('Ajoute une description'); if (amount == null) return toast('Indique un montant');
+      const data = { cat: $('#iCat', sh).value, label, amount: round2(amount), note: $('#iNote', sh).value.trim() };
+      if (ed) Object.assign(item, data); else (trip.items = trip.items || []).push({ id: uid(), ...data });
+      await save(); closeSheet(); render();
+    };
+    if (ed) $('[data-a=del]', sh).onclick = async () => { trip.items = trip.items.filter((i) => i !== item); await save(); closeSheet(); render(); };
+  });
+}
+
+/* ---------- Patrimoine ---------- */
+ROUTES.wealth = () => {
+  setTitle('Patrimoine', '#/more');
+  $('#topRight').innerHTML = '<button class="btn small primary" id="upd">Mettre à jour</button>';
+  $('#upd').onclick = () => snapshotSheet();
+  const wm = wealthMonths();
+  const last = wm[wm.length - 1]; const prev = wm[wm.length - 2];
+  const total = last ? wealthAt(last) : 0;
+  const pts = wm.map((m) => ({ x: monthShort(m), v: wealthAt(m), tip: monthLabel(m) + '\n' + S.assets.map((a) => a.name + ' : ' + eur0(assetValueAt(a.id, m) || 0)).join('\n') + '\nTotal : ' + eur0(wealthAt(m)) }));
+  view().innerHTML = `
+    <div class="card"><div class="muted small">Total ${last ? 'à fin ' + monthLabel(last).toLowerCase() : ''}</div><div class="hero">${eur0(total)}</div>
+      ${prev ? `<div class="small ${total - wealthAt(prev) >= 0 ? 'pos' : 'neg'}">${signed(total - wealthAt(prev), true)} sur un mois · ${signed(total - wealthAt(wm[0]), true)} depuis ${monthLabel(wm[0]).toLowerCase()}</div>` : ''}
+      <div style="margin-top:12px">${lineChart(pts, 'Évolution du patrimoine total')}</div></div>
+    <div class="section-title">Par placement</div>
+    <div class="card" style="padding:4px 16px"><ul class="list">${S.assets.map((a) => {
+      const v = last ? assetValueAt(a.id, last) : null; const pv = prev ? assetValueAt(a.id, prev) : null;
+      const first = wm.find((m) => assetValueAt(a.id, m) != null); const fv = first ? assetValueAt(a.id, first) : null;
+      return `<li class="row wrap" data-asset="${a.id}"><span class="emoji">${{ livret: '🐷', pea: '📈', cash: '💶', av: '🛡️' }[a.kind] || '💰'}</span><span class="main"><div class="t1">${esc(a.name)}</div><div class="t2">${pv != null && v != null ? signed(v - pv, true) + ' sur un mois' : ''}${fv != null && v != null && first !== last ? ' · ' + signed(v - fv, true) + ' depuis ' + monthShort(first) : ''}</div></span><span class="amt">${v != null ? eur0(v) : '—'}</span></li>`;
+    }).join('')}</ul></div>
+    ${wm.length ? `<div class="section-title">Historique</div><div class="card"><div class="table-wrap"><table class="grid-table"><thead><tr><th>Placement</th>${wm.map((m) => `<th>${monthShort(m)}</th>`).join('')}</tr></thead><tbody>
+      ${S.assets.map((a) => `<tr><td>${esc(a.name)}</td>${wm.map((m) => { const v = assetValueAt(a.id, m); return `<td>${v != null ? Math.round(v).toLocaleString('fr-FR') : '·'}</td>`; }).join('')}</tr>`).join('')}
+      </tbody><tfoot><tr><td>Total</td>${wm.map((m) => `<td>${Math.round(wealthAt(m)).toLocaleString('fr-FR')}</td>`).join('')}</tr></tfoot></table></div></div>` : ''}
+    <p class="muted small">Les variations incluent tes versements et retraits, pas seulement la performance. Touchez un placement pour le renommer ou le supprimer.</p>
+    <button class="btn block" id="addAsset">+ Ajouter un placement</button>`;
+  $('#addAsset').onclick = () => assetSheet();
+  $$('[data-asset]').forEach((el) => (el.onclick = () => assetSheet(S.assets.find((a) => a.id === el.dataset.asset))));
+};
+function snapshotSheet() {
+  const m0 = addMonths(curMonth(), new Date().getDate() >= 25 ? 0 : -1);
+  openSheet(`<div class="sheet-head"><button data-a="x">Annuler</button><h3>Valeurs de fin de mois</h3><span style="width:50px"></span></div>
+    <label class="field"><span>Mois</span><input class="input" type="month" id="sMonth" value="${m0}"></label>
+    <div id="sFields"></div>
+    <button class="btn primary block" data-a="ok">Enregistrer</button>`, (sh) => {
+    const fill = () => {
+      const m = $('#sMonth', sh).value;
+      $('#sFields', sh).innerHTML = S.assets.map((a) => { const cur = assetValueAt(a.id, m); const last = lastAssetValue(a.id); return `<label class="field"><span>${esc(a.name)}${last && cur == null ? ` <span class="muted">(dernier : ${eur(last.value)})</span>` : ''}</span><input class="input" inputmode="decimal" data-av="${a.id}" value="${cur != null ? String(cur).replace('.', ',') : ''}" placeholder="${last ? String(last.value).replace('.', ',') : '0'}"></label>`; }).join('');
+    };
+    fill(); $('#sMonth', sh).onchange = fill;
+    $('[data-a=x]', sh).onclick = closeSheet;
+    $('[data-a=ok]', sh).onclick = async () => {
+      const m = $('#sMonth', sh).value; if (!m) return toast('Choisis un mois');
+      for (const el of $$('[data-av]', sh)) {
+        const raw = el.value.trim(); const v = raw ? parseAmount(raw) : parseAmount(el.placeholder);
+        if (v == null) continue;
+        S.snapshots = S.snapshots.filter((s) => !(s.assetId === el.dataset.av && s.month === m));
+        S.snapshots.push({ assetId: el.dataset.av, month: m, value: round2(v) });
+      }
+      await save(); closeSheet(); render(); toast('Valeurs enregistrées');
+    };
+  });
+}
+function assetSheet(a) {
+  const ed = !!a;
+  openSheet(`<div class="sheet-head"><button data-a="x">Annuler</button><h3>${ed ? 'Modifier' : 'Nouveau placement'}</h3><span style="width:50px"></span></div>
+    <label class="field"><span>Nom</span><input class="input" id="aName" value="${esc(a ? a.name : '')}" placeholder="Ex. Compte-titres, Crypto, LDDS"></label>
+    <label class="field"><span>Type</span><select class="input" id="aKind">${[['livret', 'Livret / épargne réglementée'], ['pea', 'Actions / PEA / CTO'], ['av', 'Assurance vie'], ['cash', 'Espèces / liquidités'], ['autre', 'Autre']].map(([k, n]) => `<option value="${k}" ${a && a.kind === k ? 'selected' : ''}>${n}</option>`).join('')}</select></label>
+    <button class="btn primary block" data-a="ok">${ed ? 'Enregistrer' : 'Ajouter'}</button>
+    ${ed ? '<button class="btn danger block" data-a="del" style="margin-top:8px">Supprimer ce placement et son historique</button>' : ''}`, (sh) => {
+    $('[data-a=x]', sh).onclick = closeSheet;
+    $('[data-a=ok]', sh).onclick = async () => {
+      const name = $('#aName', sh).value.trim(); if (!name) return toast('Donne un nom');
+      if (ed) { a.name = name; a.kind = $('#aKind', sh).value; } else S.assets.push({ id: uid(), name, kind: $('#aKind', sh).value });
+      await save(); closeSheet(); render();
+    };
+    if (ed) $('[data-a=del]', sh).onclick = () => confirmSheet('Supprimer ?', `« ${esc(a.name)} » et toutes ses valeurs seront supprimés.`, 'Supprimer', async () => { S.assets = S.assets.filter((x) => x !== a); S.snapshots = S.snapshots.filter((s) => s.assetId !== a.id); await save(); render(); });
+  });
+}
+
+/* ---------- Paris sportifs ---------- */
+ROUTES.bets = () => {
+  setTitle('Paris sportifs', '#/more');
+  const b = betStats();
+  const txs = S.transactions.filter((t) => t.categoryId === 'paris' || t.categoryId === 'gains-paris').sort((a, b) => b.date.localeCompare(a.date));
+  const months = [...new Set(txs.map((t) => monthOf(t.date)))].sort().reverse();
+  const sites = {};
+  for (const t of txs) { const k = merchantKey(t.label).split(' ')[0] || 'Autre'; const s = (sites[k] = sites[k] || { staked: 0, won: 0 }); if (t.categoryId === 'paris') s.staked += t.amount; else s.won += t.amount; }
+  view().innerHTML = `
+    <div class="card"><div class="muted small">Bilan net depuis le début</div><div class="hero ${b.net >= 0 ? 'pos' : 'neg'}">${signed(b.net)}</div>
+      <div class="stats"><div class="stat"><div class="label">Misé / déposé</div><div class="value">${eur0(b.staked)}</div></div><div class="stat"><div class="label">Récupéré</div><div class="value">${eur0(b.won)}</div></div><div class="stat"><div class="label">Retour</div><div class="value">${b.staked ? Math.round((b.won / b.staked) * 100) + ' %' : '—'}</div></div></div>
+      <div class="btn-row"><button class="btn small" id="addBet">+ Mise / dépôt</button><button class="btn small primary" id="addWin">+ Gain / retrait</button></div></div>
+    ${Object.keys(sites).length ? `<div class="section-title">Par site</div><div class="card">${Object.entries(sites).map(([k, s]) => `<div class="kv"><span>${esc(cap(k.toLowerCase()))}</span><span class="num ${s.won - s.staked >= 0 ? 'pos' : 'neg'}">${signed(round2(s.won - s.staked))}</span></div>`).join('')}</div>` : ''}
+    ${months.length ? `<div class="section-title">Par mois</div><div class="card">${months.map((m) => { const x = txs.filter((t) => monthOf(t.date) === m); const n = sum(x.filter((t) => t.categoryId === 'gains-paris'), (t) => t.amount) - sum(x.filter((t) => t.categoryId === 'paris'), (t) => t.amount); return `<div class="kv"><span>${monthLabel(m)}</span><span class="num ${n >= 0 ? 'pos' : 'neg'}">${signed(round2(n))}</span></div>`; }).join('')}</div>` : ''}
+    <div class="section-title">Opérations</div>
+    <div class="card" style="padding:4px 16px">${txs.length ? `<ul class="list">${txs.map(txRow).join('')}</ul>` : '<p class="muted">Utilise la catégorie « Paris sportifs (mises) » pour tes dépôts et « Gains paris sportifs » pour tes gains.</p>'}</div>`;
+  bindTxRows();
+  $('#addBet').onclick = () => openTxSheet(null, { type: 'expense', categoryId: 'paris' });
+  $('#addWin').onclick = () => openTxSheet(null, { type: 'income', categoryId: 'gains-paris' });
+};
+
+/* ---------- Analyses ---------- */
+ROUTES.insights = () => {
+  setTitle('Analyses & conseils', '#/more');
+  const ins = computeInsights();
+  view().innerHTML = `
+    <div class="card">${ins.length ? ins.map(insightHTML).join('') : '<p class="muted">Ajoute quelques semaines d’opérations pour obtenir des analyses.</p>'}</div>
+    <p class="muted small">Ces conseils sont calculés automatiquement à partir de tes données, directement sur ton téléphone. Les montants « jusqu'à » sont des ordres de grandeur, pas des promesses. Ce ne sont pas des conseils en investissement personnalisés.</p>
+    <div class="card"><h2><span>🤖 Analyse approfondie avec Claude</span></h2>
+      <p class="small" style="margin-top:0">Exporte tes données et envoie le fichier à Claude dans ton projet « Banque » pour une analyse détaillée.</p>
+      <button class="btn primary block" id="expAI">Exporter mes données</button></div>`;
+  $('#expAI').onclick = exportJSON;
+};
+
+/* ---------- Import CSV ---------- */
+let pendingImport = null;
+ROUTES.import = () => {
+  setTitle('Importer un relevé', '#/more');
+  if (pendingImport) return renderImportPreview();
+  view().innerHTML = `
+    <div class="card"><h2><span>Depuis Société Générale</span></h2>
+      <ol class="small" style="padding-left:18px;margin:0">
+        <li>Sur le site SG (ordinateur ou navigateur du téléphone) : <b>Mes comptes</b> → ton compte → <b>Télécharger</b> (ou « Exporter »).</li>
+        <li>Choisis la période et le format <b>CSV</b> (ou « Excel / tableur »), puis télécharge.</li>
+        <li>Sélectionne le fichier ci-dessous.</li>
+      </ol>
+      <label class="btn primary block" style="margin-top:14px">📄 Choisir le fichier CSV<input type="file" id="csvFile" accept=".csv,text/csv,.txt" hidden></label>
+      <p class="muted small" style="margin-bottom:0">Les doublons (opérations déjà importées ou déjà saisies à la main) sont détectés et décochés automatiquement. Le fichier est lu uniquement sur ton téléphone.</p>
+    </div>`;
+  $('#csvFile').onchange = async (e) => {
+    const f = e.target.files[0]; if (!f) return;
+    try {
+      const rows = parseCSV(decodeFile(await f.arrayBuffer()));
+      const items = analyzeBankCSV(rows);
+      if (!items.length) throw new Error('Aucune opération trouvée dans ce fichier.');
+      pendingImport = prepareImport(items);
+      render();
+    } catch (err) { toast(err.message || 'Fichier illisible'); }
+  };
+};
+function renderImportPreview() {
+  const items = pendingImport;
+  const n = items.filter((i) => i.include).length;
+  const optList = (it) => ['expense', 'income', 'transfer'].map((ty) => `<optgroup label="${ty === 'expense' ? 'Dépenses' : ty === 'income' ? 'Revenus' : 'Interne'}">${catsOf(ty).map((c) => `<option value="${c.id}" ${c.id === it.categoryId ? 'selected' : ''}>${c.icon} ${esc(c.name)}</option>`).join('')}</optgroup>`).join('');
+  const range = items.length ? shortDate(items[items.length - 1].date) + ' → ' + shortDate(items[0].date) : '';
+  view().innerHTML = `
+    <div class="card"><div><b>${items.length}</b> opérations trouvées <span class="muted small">(${range})</span></div>
+      <div class="muted small">${items.filter((i) => i.dup).length} doublon(s) probable(s) décoché(s). Vérifie les catégories : quand tu en changes une, l'appli s'en souvient pour les prochains imports.</div>
+      <div class="btn-row"><button class="btn" id="impCancel">Annuler</button><button class="btn primary" id="impGo">Importer ${n}</button></div></div>
+    <div class="card" style="padding:4px 16px">${items.map((it, i) => `<div class="import-row ${it.dup ? 'dup' : ''}">
+      <input type="checkbox" data-inc="${i}" ${it.include ? 'checked' : ''} aria-label="Importer">
+      <div style="min-width:0"><div class="t1" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:550">${esc(it.label)}</div><div class="small muted">${shortDate(it.date)}${it.dup ? `<span class="badge">${it.dup}</span>` : ''}</div></div>
+      <div class="num ${it.isIncome ? 'pos' : ''}" style="font-weight:600">${it.isIncome ? '+' : '−'}${eur(it.amount)}</div>
+      <select class="input" data-ic="${i}">${optList(it)}</select></div>`).join('')}</div>`;
+  $('#impCancel').onclick = () => { pendingImport = null; render(); };
+  $$('[data-inc]').forEach((el) => (el.onchange = () => { items[+el.dataset.inc].include = el.checked; $('#impGo').textContent = 'Importer ' + items.filter((i) => i.include).length; }));
+  $$('[data-ic]').forEach((el) => (el.onchange = () => {
+    const it = items[+el.dataset.ic]; it.categoryId = el.value;
+    if (learnRule(it.raw, el.value)) {
+      // applique la règle aux autres lignes du même marchand
+      const key = merchantKey(it.raw); let k = 0;
+      items.forEach((o, j) => { if (o !== it && merchantKey(o.raw) === key && o.isIncome === it.isIncome) { o.categoryId = el.value; const s = $(`[data-ic="${j}"]`); if (s) s.value = el.value; k++; } });
+      toast(k ? `Mémorisé, ${k} autre(s) ligne(s) mise(s) à jour` : 'Catégorie mémorisée');
+    }
+  }));
+  $('#impGo').onclick = async () => {
+    const sel = items.filter((i) => i.include);
+    for (const it of sel) S.transactions.push({ id: uid(), date: it.date, amount: it.amount, categoryId: it.categoryId, label: it.label, note: '', source: 'csv', importKey: it.importKey, raw: it.raw });
+    pendingImport = null; await save(); toast(sel.length + ' opérations importées ✓'); location.hash = '#/ops'; UI.month = sel.length ? monthOf(sel[0].date) : UI.month; render();
+  };
+}
+
+/* ---------- Récurrences ---------- */
+ROUTES.recurring = () => {
+  setTitle('Opérations récurrentes', '#/more');
+  $('#topRight').innerHTML = '<button class="btn small primary" id="addRec">+ Ajouter</button>';
+  $('#addRec').onclick = () => recSheet();
+  const list = S.recurring;
+  const tExp = sum(list.filter((r) => r.active && cat(r.categoryId).type === 'expense'), (r) => r.amount);
+  const tInc = sum(list.filter((r) => r.active && cat(r.categoryId).type === 'income'), (r) => r.amount);
+  view().innerHTML = `
+    <p class="muted small">Ces opérations sont ajoutées automatiquement chaque mois, le jour indiqué. Plus besoin de les saisir.</p>
+    <div class="card"><div class="kv"><span>Revenus fixes / mois</span><b class="num pos">+${eur(tInc)}</b></div><div class="kv"><span>Charges fixes / mois</span><b class="num">−${eur(tExp)}</b></div><div class="kv"><span>Reste pour vivre</span><b class="num">${signed(round2(tInc - tExp))}</b></div></div>
+    <div class="card" style="padding:4px 16px">${list.length ? `<ul class="list">${list.map((r) => `<li class="row" data-rec="${r.id}" style="${r.active ? '' : 'opacity:.5'}"><span class="emoji">${cat(r.categoryId).icon}</span><span class="main"><div class="t1">${esc(r.label)}</div><div class="t2">Le ${r.day} du mois · ${esc(cat(r.categoryId).name)}${r.active ? '' : ' · en pause'}</div></span><span class="amt ${cat(r.categoryId).type === 'income' ? 'pos' : ''}">${cat(r.categoryId).type === 'income' ? '+' : '−'}${eur(r.amount)}</span></li>`).join('')}</ul>` : '<p class="muted">Aucune opération récurrente.</p>'}</div>`;
+  $$('[data-rec]').forEach((el) => (el.onclick = () => recSheet(S.recurring.find((r) => r.id === el.dataset.rec))));
+};
+function recSheet(r) {
+  const ed = !!r;
+  const opts = ['expense', 'income', 'transfer'].map((ty) => `<optgroup label="${ty === 'expense' ? 'Dépenses' : ty === 'income' ? 'Revenus' : 'Interne'}">${catsOf(ty).map((c) => `<option value="${c.id}" ${r && r.categoryId === c.id ? 'selected' : ''}>${c.icon} ${esc(c.name)}</option>`).join('')}</optgroup>`).join('');
+  openSheet(`<div class="sheet-head"><button data-a="x">Annuler</button><h3>${ed ? 'Modifier' : 'Nouvelle récurrence'}</h3><span style="width:50px"></span></div>
+    <label class="field"><span>Libellé</span><input class="input" id="rLabel" value="${esc(r ? r.label : '')}" placeholder="Ex. Forfait mobile"></label>
+    <div class="inline-fields"><label class="field"><span>Montant (€)</span><input class="input" id="rAmt" inputmode="decimal" value="${r ? String(r.amount).replace('.', ',') : ''}"></label>
+    <label class="field"><span>Jour du mois</span><input class="input" id="rDay" type="number" min="1" max="31" value="${r ? r.day : 1}"></label></div>
+    <label class="field"><span>Catégorie</span><select class="input" id="rCat">${opts}</select></label>
+    ${ed ? `<label class="field" style="display:flex;gap:10px;align-items:center"><input type="checkbox" id="rActive" ${r.active ? 'checked' : ''}> <span style="margin:0">Active</span></label>` : `<label class="field"><span>À partir de</span><input class="input" type="month" id="rStart" value="${curMonth()}"></label>`}
+    <button class="btn primary block" data-a="ok">${ed ? 'Enregistrer' : 'Ajouter'}</button>
+    ${ed ? '<button class="btn danger block" data-a="del" style="margin-top:8px">Supprimer</button>' : ''}`, (sh) => {
+    $('[data-a=x]', sh).onclick = closeSheet;
+    $('[data-a=ok]', sh).onclick = async () => {
+      const label = $('#rLabel', sh).value.trim(); const amount = parseAmount($('#rAmt', sh).value); const day = Math.max(1, Math.min(31, +$('#rDay', sh).value || 1));
+      if (!label || !amount) return toast('Libellé et montant requis');
+      const data = { label, amount: round2(amount), day, categoryId: $('#rCat', sh).value };
+      if (ed) { Object.assign(r, data); r.active = $('#rActive', sh).checked; }
+      else S.recurring.push({ id: uid(), active: true, startMonth: $('#rStart', sh).value || curMonth(), lastApplied: null, ...data });
+      const n = applyRecurring(); await save(); closeSheet(); render(); if (n) toast(n + ' opération(s) ajoutée(s)');
+    };
+    if (ed) $('[data-a=del]', sh).onclick = () => confirmSheet('Supprimer ?', 'Les opérations déjà créées restent dans ton historique.', 'Supprimer', async () => { S.recurring = S.recurring.filter((x) => x !== r); await save(); render(); });
+  });
+}
+
+/* ---------- Catégories ---------- */
+ROUTES.categories = () => {
+  setTitle('Catégories & budgets', '#/more');
+  $('#topRight').innerHTML = '<button class="btn small primary" id="addCat">+ Ajouter</button>';
+  $('#addCat').onclick = () => catSheet();
+  const sec = (ty, title) => `<div class="section-title">${title}</div><div class="card" style="padding:4px 16px"><ul class="list">${catsOf(ty).map((c) => `<li class="row" data-c="${c.id}"><span class="emoji">${c.icon}</span><span class="main"><div class="t1">${esc(c.name)}</div>${c.budget ? `<div class="t2">Budget : ${eur0(c.budget)}/mois</div>` : ''}</span><span class="chev">›</span></li>`).join('')}</ul></div>`;
+  view().innerHTML = `<p class="muted small">Fixe un budget mensuel sur une catégorie pour voir une barre de progression dans le récap et être alerté en cas de dépassement.</p>` + sec('expense', 'Dépenses') + sec('income', 'Revenus') + sec('transfer', 'Mouvements internes (ni revenu ni dépense)') +
+    (S.rules.length ? `<div class="section-title">Règles d'import mémorisées</div><div class="card" style="padding:4px 16px"><ul class="list">${S.rules.map((r, i) => `<li class="row"><span class="main"><div class="t1">« ${esc(r.pattern)} »</div><div class="t2">→ ${cat(r.categoryId).icon} ${esc(cat(r.categoryId).name)}</div></span><button class="btn small danger" data-rule="${i}">Oublier</button></li>`).join('')}</ul></div>` : '');
+  $$('[data-c]').forEach((el) => (el.onclick = () => catSheet(cat(el.dataset.c))));
+  $$('[data-rule]').forEach((el) => (el.onclick = async (e) => { e.stopPropagation(); S.rules.splice(+el.dataset.rule, 1); await save(); render(); }));
+};
+function catSheet(c) {
+  const ed = !!c;
+  openSheet(`<div class="sheet-head"><button data-a="x">Annuler</button><h3>${ed ? 'Modifier la catégorie' : 'Nouvelle catégorie'}</h3><span style="width:50px"></span></div>
+    <div class="inline-fields"><label class="field" style="flex:0 0 80px"><span>Icône</span><input class="input" id="cIcon" value="${esc(c ? c.icon : '🏷️')}" style="text-align:center;font-size:22px"></label>
+    <label class="field"><span>Nom</span><input class="input" id="cName" value="${esc(c ? c.name : '')}"></label></div>
+    ${ed ? '' : `<label class="field"><span>Type</span><select class="input" id="cType"><option value="expense">Dépense</option><option value="income">Revenu</option><option value="transfer">Mouvement interne</option></select></label>`}
+    ${!ed || c.type === 'expense' ? `<label class="field"><span>Budget mensuel (€, facultatif)</span><input class="input" id="cBudget" inputmode="decimal" value="${c && c.budget ? String(c.budget).replace('.', ',') : ''}" placeholder="Aucun"></label>` : ''}
+    <button class="btn primary block" data-a="ok">${ed ? 'Enregistrer' : 'Ajouter'}</button>
+    ${ed ? '<button class="btn danger block" data-a="del" style="margin-top:8px">Supprimer</button>' : ''}`, (sh) => {
+    $('[data-a=x]', sh).onclick = closeSheet;
+    $('[data-a=ok]', sh).onclick = async () => {
+      const name = $('#cName', sh).value.trim(); if (!name) return toast('Donne un nom');
+      const b = $('#cBudget', sh); const budget = b && b.value.trim() ? parseAmount(b.value) || 0 : 0;
+      if (ed) Object.assign(c, { name, icon: $('#cIcon', sh).value.trim() || '🏷️', budget });
+      else S.categories.push({ id: uid(), name, icon: $('#cIcon', sh).value.trim() || '🏷️', type: $('#cType', sh).value, budget });
+      await save(); closeSheet(); render();
+    };
+    if (ed) $('[data-a=del]', sh).onclick = () => {
+      const used = S.transactions.filter((t) => t.categoryId === c.id).length;
+      const fallback = c.type === 'income' ? 'autres-revenus' : c.type === 'transfer' ? 'epargne' : 'divers';
+      if (c.id === fallback) return toast('Cette catégorie ne peut pas être supprimée');
+      confirmSheet('Supprimer la catégorie ?', used ? `${used} opération(s) seront déplacées dans « ${esc(cat(fallback).name)} ».` : 'Aucune opération ne l’utilise.', 'Supprimer', async () => {
+        S.transactions.forEach((t) => { if (t.categoryId === c.id) t.categoryId = fallback; });
+        S.recurring.forEach((r) => { if (r.categoryId === c.id) r.categoryId = fallback; });
+        S.rules = S.rules.filter((r) => r.categoryId !== c.id);
+        S.categories = S.categories.filter((x) => x !== c); await save(); render();
+      });
+    };
+  });
+}
+
+/* ---------- Réglages ---------- */
+ROUTES.settings = () => {
+  setTitle('Sauvegarde & réglages', '#/more');
+  view().innerHTML = `
+    <div class="card"><h2><span>💾 Sauvegarde</span></h2>
+      <p class="small" style="margin-top:0">Tes données sont stockées uniquement sur ce téléphone. Si tu supprimes l'appli ou changes de téléphone, elles sont perdues sans sauvegarde.${S.settings.lastBackup ? ' Dernière sauvegarde : <b>' + shortDate(S.settings.lastBackup) + '</b>.' : ''}</p>
+      <button class="btn primary block" id="bJson">Exporter une sauvegarde (.json)</button>
+      <p class="muted small">C'est aussi ce fichier qu'il faut envoyer à Claude pour une analyse détaillée.</p>
+      <label class="btn block" style="margin-top:8px">Restaurer une sauvegarde<input type="file" id="restore" accept=".json,application/json" hidden></label>
+    </div>
+    <div class="card"><h2><span>📤 Export tableur</span></h2>
+      <button class="btn block" id="bCsv">Exporter les opérations (.csv pour Excel)</button></div>
+    <div class="card"><h2><span>ℹ️ Infos</span></h2>
+      <div class="kv"><span>Opérations</span><b>${S.transactions.length}</b></div>
+      <div class="kv"><span>Voyages</span><b>${S.trips.length}</b></div>
+      <div class="kv"><span>Version</span><b>${APP_VERSION}</b></div>
+      <button class="btn block" id="persist" style="margin-top:8px">Protéger le stockage</button>
+      <button class="btn danger block" id="wipe" style="margin-top:8px">Effacer toutes les données</button></div>`;
+  $('#bJson').onclick = exportJSON;
+  $('#bCsv').onclick = exportCSV;
+  $('#persist').onclick = async () => { if (navigator.storage && navigator.storage.persist) { const ok = await navigator.storage.persist(); toast(ok ? 'Stockage protégé ✓' : 'Ajoute l’appli à l’écran d’accueil pour protéger le stockage'); } else toast('Non disponible sur ce navigateur'); };
+  $('#restore').onchange = async (e) => {
+    const f = e.target.files[0]; if (!f) return;
+    try {
+      const data = JSON.parse(await f.text());
+      if (!data || !Array.isArray(data.transactions)) throw new Error();
+      const n = data.transactions.length;
+      confirmSheet('Restaurer cette sauvegarde ?', `Elle contient ${n} opérations${data.trips ? ', ' + data.trips.length + ' voyage(s)' : ''}. Tes données actuelles sur ce téléphone seront remplacées.`, 'Restaurer', async () => {
+        delete data.app; delete data.exportedAt;
+        S = migrate(data); applyRecurring(); await save(); toast('Sauvegarde restaurée ✓'); location.hash = '#/home'; render();
+      }, false);
+    } catch { toast('Ce fichier n’est pas une sauvegarde valide'); }
+    e.target.value = '';
+  };
+  $('#wipe').onclick = () => confirmSheet('Tout effacer ?', 'Toutes tes opérations, voyages et placements seront supprimés de ce téléphone. Fais une sauvegarde avant.', 'Tout effacer', async () => { S = defaultState(); await save(); location.hash = '#/home'; render(); });
+};
+
+/* ============================== Routeur ============================== */
+function render() {
+  const h = location.hash.replace(/^#\/?/, '') || 'home';
+  const [name, arg] = h.split('/');
+  const fn = ROUTES[name] || ROUTES.home;
+  const tab = ['home', 'ops', 'recap'].includes(name) ? name : 'more';
+  $$('.tabbar a').forEach((a) => a.classList.toggle('active', a.dataset.tab === tab));
+  fn(arg);
+}
+let lastRoute = '';
+window.addEventListener('hashchange', () => {
+  const r = location.hash.split('/')[1] || 'home';
+  if (r !== 'ops' && lastRoute === 'ops') { UI.catFilter = ''; UI.search = ''; }
+  lastRoute = r; closeSheet(); render(); window.scrollTo(0, 0);
+});
+
+/* Infobulles des graphiques (toucher ou survol) */
+function showTip(el, x, y) {
+  const tip = $('#tooltip'); tip.textContent = el.getAttribute('data-tip'); tip.hidden = false;
+  const r = tip.getBoundingClientRect();
+  tip.style.left = Math.max(8, Math.min(window.innerWidth - r.width - 8, x - r.width / 2)) + 'px';
+  tip.style.top = Math.max(8, y - r.height - 14) + 'px';
+}
+document.addEventListener('pointermove', (e) => { const el = e.target.closest && e.target.closest('[data-tip]'); if (el && e.pointerType === 'mouse') showTip(el, e.clientX, e.clientY); else if (e.pointerType === 'mouse') $('#tooltip').hidden = true; });
+document.addEventListener('click', (e) => { const el = e.target.closest && e.target.closest('[data-tip]'); if (el) showTip(el, e.clientX, e.clientY); else $('#tooltip').hidden = true; });
+window.addEventListener('scroll', () => ($('#tooltip').hidden = true), { passive: true });
+
+/* ============================== Démarrage ============================== */
+async function init() {
+  const stored = await Store.get('state');
+  S = stored ? migrate(stored) : defaultState();
+  const n = applyRecurring();
+  await save();
+  $('#fab').onclick = () => openTxSheet(null);
+  $('#sheetBackdrop').onclick = closeSheet;
+  lastRoute = location.hash.split('/')[1] || 'home';
+  render();
+  if (n) toast(n + ' opération(s) récurrente(s) ajoutée(s)');
+  if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+    navigator.serviceWorker.register('sw.js').then((reg) => {
+      reg.addEventListener('updatefound', () => {
+        const w = reg.installing; if (!w) return;
+        w.addEventListener('statechange', () => { if (w.state === 'installed' && navigator.serviceWorker.controller) toast('Nouvelle version disponible : ferme et rouvre l’appli'); });
+      });
+    }).catch(() => {});
+  }
+  if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+}
+init();
