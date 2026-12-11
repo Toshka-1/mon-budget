@@ -1,7 +1,7 @@
 'use strict';
 /* Mon Budget — appli de suivi de budget, 100 % locale (IndexedDB). */
 
-const APP_VERSION = '1.1.0';
+const APP_VERSION = '1.1.1';
 const DATA_VERSION = 1;
 
 /* ============================== Utilitaires ============================== */
@@ -1238,7 +1238,7 @@ async function init() {
   } else render();
   if (n) toast(n + ' opération(s) récurrente(s) ajoutée(s)');
   if ('serviceWorker' in navigator && location.protocol !== 'file:') {
-    navigator.serviceWorker.register('sw.js').then((reg) => {
+    navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then((reg) => {
       reg.addEventListener('updatefound', () => {
         const w = reg.installing; if (!w) return;
         w.addEventListener('statechange', () => { if (w.state === 'installed' && navigator.serviceWorker.controller) toast('Nouvelle version disponible : ferme et rouvre l’appli'); });
