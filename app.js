@@ -1,7 +1,7 @@
 'use strict';
 /* Mon Budget — appli de suivi de budget, 100 % locale (IndexedDB). */
 
-const APP_VERSION = '1.5.0';
+const APP_VERSION = '1.6.0';
 const DATA_VERSION = 1;
 
 /* ============================== Utilitaires ============================== */
@@ -136,6 +136,7 @@ function defaultState() {
     recurring: [],
     trips: [],
     splits: [],
+    periods: [],
     assets: DEFAULT_ASSETS.map((a) => ({ ...a })),
     snapshots: [],
     rules: [],
@@ -362,7 +363,7 @@ async function decodeImportCode(code) {
 }
 function restoreData(data, onDone) {
   if (Array.isArray(data.merge)) {
-    const keys = data.merge.filter((k) => ['trips', 'assets', 'snapshots', 'recurring'].includes(k) && Array.isArray(data[k]));
+    const keys = data.merge.filter((k) => ['trips', 'assets', 'snapshots', 'recurring', 'periods'].includes(k) && Array.isArray(data[k]));
     const doMerge = async () => {
       for (const k of keys) for (const it of data[k]) {
         const idx = k === 'snapshots' ? S.snapshots.findIndex((x) => x.assetId === it.assetId && x.month === it.month) : S[k].findIndex((x) => x.id === it.id);
@@ -666,6 +667,7 @@ function openTxSheet(tx, preset = {}) {
     label: editing ? tx.label : '',
     date: editing ? tx.date : todayISO(),
     tripId: editing ? tx.tripId || '' : preset.tripId || '',
+    periodId: editing ? tx.periodId || '' : preset.periodId || '',
     note: editing ? tx.note || '' : '',
   };
   const labels = [...new Set(S.transactions.slice(-400).map((t) => t.label).filter(Boolean))].slice(-150);
@@ -689,12 +691,13 @@ function openTxSheet(tx, preset = {}) {
         <label class="field"><span>Date</span><input class="input" type="date" id="fDate" value="${st.date}"></label>
         ${st.type === 'expense' && trips.length ? `<label class="field"><span>Voyage</span><select class="input" id="fTrip"><option value="">Aucun</option>${trips.map((t) => `<option value="${t.id}" ${t.id === st.tripId ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</select></label>` : ''}
       </div>
+      ${S.periods.length ? `<label class="field"><span>Séjour</span><select class="input" id="fPeriod"><option value="">Selon la date</option>${S.periods.map((p) => `<option value="${p.id}" ${p.id === st.periodId ? 'selected' : ''}>${esc((p.icon || '') + ' ' + p.name)}</option>`).join('')}<option value="none" ${st.periodId === 'none' ? 'selected' : ''}>Hors séjour</option></select></label>` : ''}
       <label class="field"><span>Note (facultatif)</span><input class="input" id="fNote" value="${esc(st.note)}"></label>
       <button class="btn primary block" data-a="save">${editing ? 'Enregistrer' : 'Ajouter'}</button>
       ${editing ? '<button class="btn danger block" data-a="del" style="margin-top:8px">Supprimer cette opération</button>' : ''}
     `, (sh) => {
       const amountEl = $('#fAmount', sh);
-      const sync = () => { st.amount = amountEl.value; st.label = $('#fLabel', sh).value; st.date = $('#fDate', sh).value; st.note = $('#fNote', sh).value; const tr = $('#fTrip', sh); if (tr) st.tripId = tr.value; };
+      const sync = () => { st.amount = amountEl.value; st.label = $('#fLabel', sh).value; st.date = $('#fDate', sh).value; st.note = $('#fNote', sh).value; const tr = $('#fTrip', sh); if (tr) st.tripId = tr.value; const pe = $('#fPeriod', sh); if (pe) st.periodId = pe.value; };
       $$('[data-type]', sh).forEach((b) => (b.onclick = () => { sync(); st.type = b.dataset.type; draw(); }));
       $$('[data-cat]', sh).forEach((b) => (b.onclick = () => { st.categoryId = b.dataset.cat; $$('[data-cat]', sh).forEach((x) => x.classList.toggle('on', x === b)); if (st.categoryId === 'voyages' && $('#fTrip', sh) && !$('#fTrip', sh).value && S.trips.length) $('#fTrip', sh).focus(); }));
       $('#fLabel', sh).addEventListener('change', () => {
@@ -710,7 +713,7 @@ function openTxSheet(tx, preset = {}) {
         if (!amount || amount <= 0) { toast('Indique un montant'); amountEl.focus(); return; }
         if (!st.categoryId) { toast('Choisis une catégorie'); return; }
         if (!st.date) { toast('Indique une date'); return; }
-        const data = { amount: round2(amount), categoryId: st.categoryId, label: st.label.trim(), date: st.date, note: st.note.trim(), tripId: st.type === 'expense' ? st.tripId || undefined : undefined };
+        const data = { amount: round2(amount), categoryId: st.categoryId, label: st.label.trim(), date: st.date, note: st.note.trim(), tripId: st.type === 'expense' ? st.tripId || undefined : undefined, periodId: st.periodId || undefined };
         const prevTrip = editing ? tx.tripId : undefined;
         let saved = tx;
         if (editing) Object.assign(tx, data); else { saved = { id: uid(), source: 'manual', ...data }; S.transactions.push(saved); }
@@ -765,6 +768,7 @@ ROUTES.home = () => {
         <div class="stat"><div class="label">Épargné</div><div class="value">${eur0(t.tr)}</div></div>
       </div>
     </div>
+    ${periodHomeCard()}
     ${showReport ? `<div class="card"><h2><span>📅 Bilan de ${MONTHS[+lastM.slice(5) - 1]}</span><button class="btn small" id="reportOk">OK, vu</button></h2>${reportHTML(monthReport(lastM))}<a class="small" href="#/recap" id="reportMore" style="display:inline-block;margin-top:8px">Voir le détail ›</a></div>` : ''}
     ${deadlines.map((x) => `<div class="banner" data-trip-link="${x.tr.id}" style="cursor:pointer"><span>⏰</span><span style="flex:1"><b>${esc(x.i.label)}</b> (${esc(x.tr.name)}) : date limite ${x.d === 0 ? "aujourd'hui" : 'dans ' + x.d + ' jour' + (x.d > 1 ? 's' : '')}</span><span class="chev">›</span></div>`).join('')}
     ${tripsDue > 0 ? `<a class="card" href="#/trips" style="display:block;color:inherit"><h2><span>🧳 Voyages : reste à payer</span><span class="chev">›</span></h2><div class="hero small">${eur0(tripsDue)}</div><div class="muted small">${eur0(tripsReserved)} déjà réservés, ${eur0(tripsDue - tripsReserved)} pas encore réservés. Garde cette somme de côté.</div></a>` : ''}
@@ -879,6 +883,7 @@ ROUTES.more = () => {
   setTitle('Plus');
   const items = [
     ['#/trips', '✈️', 'Voyages', 'Budgets et coûts de chaque voyage'],
+    ['#/periods', '🌎', 'Séjours', 'Argentine… : gagné, dépensé, mis de côté sur la période'],
     ['#/split', '👥', 'Partage des frais', 'Qui a payé quoi, qui doit combien'],
     ['#/wealth', '📈', 'Patrimoine & placements', 'Livret A, PEA, assurance vie…'],
     ['#/insights', '💡', 'Analyses & conseils', 'Où économiser, comment mieux placer'],
@@ -1394,6 +1399,129 @@ function settleSheet(g, t, existing) {
   });
 }
 
+/* ---------- Séjours (périodes à l'étranger, tout en euros) ---------- */
+function activePeriod(date = todayISO()) { return S.periods.find((p) => p.start && p.start <= date && (!p.end || date <= p.end)) || null; }
+function inPeriod(t, p) { if (t.periodId === 'none') return false; if (t.periodId) return t.periodId === p.id; return !!p.start && t.date >= p.start && (!p.end || t.date <= p.end); }
+function periodTx(p) { return S.transactions.filter((t) => inPeriod(t, p)); }
+function periodDates(p) { return p.start ? shortDate(p.start) + (p.end ? ' → ' + shortDate(p.end) : '') : ''; }
+function periodPhase(p) {
+  if (!p.start) return 'Dates à définir';
+  const ds = daysUntil(p.start); const de = p.end ? daysUntil(p.end) : null;
+  if (ds > 0) return `Départ dans ${ds} jour${ds > 1 ? 's' : ''}`;
+  if (de != null && de < 0) return 'Terminé';
+  const monthsTotal = p.end ? Math.max(1, Math.round((daysUntil(p.end) - ds + 1) / 30.44)) : null;
+  const monthNow = Math.floor(-ds / 30.44) + 1;
+  return `Mois ${monthNow}${monthsTotal ? ' sur ' + monthsTotal : ''}${de != null ? ` · retour dans ${de} jour${de > 1 ? 's' : ''}` : ''}`;
+}
+function periodStatsHTML(t) {
+  return `<div class="stats"><div class="stat"><div class="label">Gagné</div><div class="value">${eur0(t.inc)}</div></div><div class="stat"><div class="label">Dépensé</div><div class="value">${eur0(t.exp)}</div></div><div class="stat"><div class="label">${t.net >= 0 ? 'Mis de côté' : 'Solde'}</div><div class="value ${t.net >= 0 ? 'pos' : 'neg'}">${signed(t.net, true)}</div></div></div>`;
+}
+/* Séjour à montrer sur l'accueil : en cours, départ dans moins de 45 jours, ou terminé depuis moins de 30 jours */
+function homePeriod() {
+  const a = activePeriod(); if (a) return a;
+  const soon = S.periods.filter((p) => p.start && daysUntil(p.start) > 0 && daysUntil(p.start) <= 45).sort((a, b) => a.start.localeCompare(b.start))[0];
+  if (soon) return soon;
+  return S.periods.filter((p) => p.end && daysUntil(p.end) < 0 && daysUntil(p.end) >= -30).sort((a, b) => b.end.localeCompare(a.end))[0] || null;
+}
+function periodHomeCard() {
+  const p = homePeriod(); if (!p) return '';
+  const t = totals(periodTx(p));
+  return `<a class="card" href="#/period/${p.id}" style="display:block;color:inherit"><h2><span>${esc(p.icon || '🌎')} ${esc(p.name)}</span><span class="chev">›</span></h2>
+    <div class="muted small">${periodDates(p)} · <b>${periodPhase(p)}</b></div>${t.inc || t.exp ? periodStatsHTML(t) : '<div class="muted small" style="margin-top:6px">Tout ce que tu gagnes et dépenses pendant le séjour sera compté ici.</div>'}</a>`;
+}
+ROUTES.periods = () => {
+  setTitle('Séjours', '#/more');
+  $('#topRight').innerHTML = '<button class="btn small primary" id="newPeriod">+ Séjour</button>';
+  $('#newPeriod').onclick = () => periodSheet();
+  const ps = [...S.periods].sort((a, b) => (b.start || '').localeCompare(a.start || ''));
+  view().innerHTML = ps.length ? ps.map((p) => `<a class="card" href="#/period/${p.id}" style="display:block;color:inherit"><h2><span style="color:var(--text);font-size:17px">${esc(p.icon || '🌎')} ${esc(p.name)}</span><span class="chev">›</span></h2>
+      <div class="muted small">${periodDates(p)} · <b>${periodPhase(p)}</b></div>${periodStatsHTML(totals(periodTx(p)))}</a>`).join('')
+    : `<div class="empty"><div class="big">🌎</div><p>Crée un séjour (ex. 6 mois en Argentine) pour voir à part ce que tu gagnes, dépenses et mets de côté pendant cette période.</p><button class="btn primary" id="newPeriod2">Créer un séjour</button></div>`;
+  const n2 = $('#newPeriod2'); if (n2) n2.onclick = () => periodSheet();
+};
+function periodSheet(p) {
+  const ed = !!p;
+  openSheet(`<div class="sheet-head"><button data-a="x">Annuler</button><h3>${ed ? 'Modifier le séjour' : 'Nouveau séjour'}</h3><span style="width:50px"></span></div>
+    <div class="inline-fields"><label class="field" style="flex:0 0 72px"><span>Icône</span><input class="input" id="pIcon" value="${esc(p ? p.icon || '🌎' : '🇦🇷')}" style="text-align:center;font-size:22px"></label>
+    <label class="field"><span>Nom</span><input class="input" id="pName" value="${esc(p ? p.name : '')}" placeholder="Ex. Argentine"></label></div>
+    <div class="inline-fields"><label class="field"><span>Début</span><input class="input" type="date" id="pStart" value="${p ? p.start || '' : ''}"></label>
+    <label class="field"><span>Fin</span><input class="input" type="date" id="pEnd" value="${p ? p.end || '' : ''}"></label></div>
+    <label class="field"><span>Budget dépenses par mois (€, facultatif)</span><input class="input" id="pBudget" inputmode="decimal" value="${p && p.budget ? String(p.budget).replace('.', ',') : ''}" placeholder="Aucun"></label>
+    <p class="small muted">Toutes les opérations datées entre le début et la fin seront comptées dans ce séjour, automatiquement.</p>
+    <button class="btn primary block" data-a="ok">${ed ? 'Enregistrer' : 'Créer'}</button>
+    ${ed ? '<button class="btn danger block" data-a="del" style="margin-top:8px">Supprimer le séjour</button>' : ''}`, (sh) => {
+    const st = $('#pStart', sh); const en = $('#pEnd', sh);
+    st.addEventListener('change', () => { if (st.value && !en.value) { const d = new Date(st.value + 'T12:00:00'); d.setMonth(d.getMonth() + 6); d.setDate(d.getDate() - 1); en.value = toISO(d); } });
+    $('[data-a=x]', sh).onclick = closeSheet;
+    $('[data-a=ok]', sh).onclick = async () => {
+      const name = $('#pName', sh).value.trim(); const start = st.value; const end = en.value || null;
+      if (!name) return toast('Donne un nom'); if (!start) return toast('Indique la date de début');
+      if (end && end < start) return toast('La fin est avant le début');
+      const data = { name, icon: $('#pIcon', sh).value.trim() || '🌎', start, end, budget: round2(parseAmount($('#pBudget', sh).value) || 0) };
+      if (ed) Object.assign(p, data); else { p = { id: uid(), ...data }; S.periods.push(p); }
+      await save(); closeSheet(); if (location.hash === '#/period/' + p.id) render(); else location.hash = '#/period/' + p.id;
+    };
+    if (ed) $('[data-a=del]', sh).onclick = () => confirmSheet('Supprimer le séjour ?', 'Le séjour est supprimé, tes opérations restent dans ton budget.', 'Supprimer', async () => { S.periods = S.periods.filter((x) => x !== p); S.transactions.forEach((t) => { if (t.periodId === p.id) delete t.periodId; }); await save(); location.hash = '#/periods'; });
+  });
+}
+ROUTES.period = (id) => {
+  const p = S.periods.find((x) => x.id === id);
+  if (!p) { location.hash = '#/periods'; return; }
+  setTitle((p.icon || '🌎') + ' ' + p.name, '#/periods');
+  $('#topRight').innerHTML = '<button class="btn small" id="editPeriod">Modifier</button>';
+  $('#editPeriod').onclick = () => periodSheet(p);
+  const today = todayISO();
+  const txs = periodTx(p).sort((a, b) => b.date.localeCompare(a.date));
+  const t = totals(txs);
+  const started = !!p.start && p.start <= today;
+  const ongoing = started && (!p.end || today <= p.end);
+  const lastDay = p.end && p.end < today ? p.end : today;
+  const firstDay = txs.length && txs[txs.length - 1].date < p.start ? txs[txs.length - 1].date : p.start;
+  const months = started ? monthsBetween(firstDay.slice(0, 7), lastDay.slice(0, 7)) : [];
+  const dayMs = 86400000; const monthDays = 30.44;
+  const elapsedMonths = started ? Math.max(1, (new Date(lastDay + 'T12:00:00') - new Date(p.start + 'T12:00:00') + dayMs) / (monthDays * dayMs)) : 1;
+  const totalMonths = p.start && p.end ? Math.max(1, (new Date(p.end + 'T12:00:00') - new Date(p.start + 'T12:00:00') + dayMs) / (monthDays * dayMs)) : null;
+  const avgExp = t.exp / elapsedMonths; const avgInc = t.inc / elapsedMonths;
+  // Comparaison avec les 6 mois avant le départ, hors voyages des deux côtés
+  const noTrip = (x) => x.categoryId !== 'voyages';
+  const before = p.start ? prevMonths(p.start.slice(0, 7), 6) : [];
+  const beforeExp = before.length ? sum(before, (m) => totals(txOfMonth(m).filter(noTrip)).exp) / before.length : 0;
+  const avgExpNoTrip = totals(txs.filter(noTrip)).exp / elapsedMonths;
+  const exp = byCategory(txs, 'expense'); const inc = byCategory(txs, 'income');
+  const maxE = exp.length ? exp[0].v : 1; const maxI = inc.length ? inc[0].v : 1;
+  const cm = curMonth(); const monthExp = totals(txs.filter((x) => monthOf(x.date) === cm)).exp;
+  const bar = (c, max, total) => `<div class="cbar" data-pcat="${c.id}"><div class="top"><span class="name">${cat(c.id).icon} ${esc(cat(c.id).name)}</span><span class="num"><b>${eur(c.v)}</b></span></div><div class="bar"><span style="width:${(c.v / max) * 100}%"></span></div><div class="sub"><span>${Math.round((c.v / (total || 1)) * 100)} %</span><span>${eur0(c.v / elapsedMonths)}/mois</span></div></div>`;
+  const filt = UI.periodCat && txs.some((x) => x.categoryId === UI.periodCat) ? UI.periodCat : '';
+  const shown = filt ? txs.filter((x) => x.categoryId === filt) : txs;
+  view().innerHTML = `
+    <div class="card"><div class="muted small">${periodDates(p)} · <b>${periodPhase(p)}</b></div>
+      ${periodStatsHTML(t)}
+      <div class="btn-row"><button class="btn small" id="pAddInc">+ Revenu</button><button class="btn small primary" id="pAddExp">+ Dépense</button></div></div>
+    ${started && txs.length ? `<div class="card"><h2><span>Par mois en moyenne</span></h2>
+      <div class="kv"><span>Revenus</span><b class="num">${eur0(avgInc)}</b></div>
+      <div class="kv"><span>Dépenses</span><b class="num">${eur0(avgExp)}</b></div>
+      <div class="kv"><span>Mis de côté</span><b class="num ${avgInc - avgExp >= 0 ? 'pos' : 'neg'}">${signed(avgInc - avgExp, true)}</b></div>
+      ${beforeExp > 0 && avgExpNoTrip > 0 ? `<p class="small" style="margin:10px 0 0">${avgExpNoTrip <= beforeExp ? '📉' : '📈'} Hors voyages, tu dépenses <b>${eur0(avgExpNoTrip)}/mois</b>, soit <b>${Math.abs(Math.round((avgExpNoTrip / beforeExp - 1) * 100))} % ${avgExpNoTrip <= beforeExp ? 'de moins' : 'de plus'}</b> qu'avant ton départ (${eur0(beforeExp)}/mois).</p>` : ''}
+      ${ongoing && totalMonths ? `<p class="small muted" style="margin:6px 0 0">À ce rythme, sur tout le séjour : environ <b>${eur0(avgInc * totalMonths)}</b> gagnés, <b>${eur0(avgExp * totalMonths)}</b> dépensés, soit <b class="${avgInc >= avgExp ? 'pos' : 'neg'}">${signed((avgInc - avgExp) * totalMonths, true)}</b>.</p>` : ''}
+    </div>` : ''}
+    ${p.budget && ongoing ? `<div class="card"><h2><span>🎯 Budget de ${MONTHS[+cm.slice(5) - 1]}</span></h2>${budgetBar({ c: { id: '', icon: '', name: 'Dépenses du séjour', budget: p.budget }, spent: monthExp, ratio: monthExp / p.budget }, new Date().getDate() / daysInMonth(cm))}</div>` : ''}
+    ${exp.length ? `<div class="section-title">Dépenses par catégorie</div><div class="card">${exp.map((c) => bar(c, maxE, t.exp)).join('')}</div>` : ''}
+    ${inc.length ? `<div class="section-title">Revenus par source</div><div class="card">${inc.map((c) => bar(c, maxI, t.inc)).join('')}</div>` : ''}
+    ${months.length > 1 ? `<div class="section-title">Mois par mois</div><div class="card"><div class="table-wrap"><table class="grid-table"><thead><tr><th>Mois</th><th>Revenus</th><th>Dépenses</th><th>Solde</th></tr></thead><tbody>
+      ${months.map((m) => { const x = totals(txs.filter((y) => monthOf(y.date) === m)); return `<tr><td>${monthLabel(m)}</td><td>${Math.round(x.inc)}</td><td>${Math.round(x.exp)}</td><td class="${x.net >= 0 ? 'pos' : 'neg'}">${Math.round(x.net)}</td></tr>`; }).join('')}
+      </tbody></table></div></div>` : ''}
+    <div class="section-title">${filt ? `${cat(filt).icon} ${esc(cat(filt).name)} (${shown.length}) · <a href="#" id="pClear">tout voir</a>` : `Opérations du séjour (${txs.length})`}</div>
+    <div class="card" style="padding:4px 16px">${shown.length ? `<ul class="list">${shown.slice(0, UI.periodAll ? 9999 : 20).map(txRow).join('')}</ul>${shown.length > 20 && !UI.periodAll ? '<button class="btn block small" id="pAll" style="margin:8px 0">Tout afficher</button>' : ''}` : `<p class="muted">${started ? 'Aucune opération pour l’instant.' : 'Les opérations datées pendant le séjour apparaîtront ici automatiquement.'}</p>`}</div>
+    <p class="muted small">Les opérations datées entre le début et la fin du séjour sont comptées ici, et restent aussi dans ton budget habituel. Pour compter une dépense faite avant le départ (billet d'avion, caution…), ouvre-la et choisis ce séjour dans le champ « Séjour ».</p>`;
+  bindTxRows();
+  const preset = { periodId: ongoing ? '' : p.id };
+  $('#pAddExp').onclick = () => openTxSheet(null, { type: 'expense', ...preset });
+  $('#pAddInc').onclick = () => openTxSheet(null, { type: 'income', ...preset });
+  const pa = $('#pAll'); if (pa) pa.onclick = () => { UI.periodAll = true; render(); };
+  const pc = $('#pClear'); if (pc) pc.onclick = (e) => { e.preventDefault(); UI.periodCat = ''; render(); };
+  $$('[data-pcat]').forEach((el) => (el.onclick = () => { UI.periodCat = UI.periodCat === el.dataset.pcat ? '' : el.dataset.pcat; render(); }));
+};
+
 /* ---------- Patrimoine ---------- */
 ROUTES.wealth = () => {
   setTitle('Patrimoine', '#/more');
@@ -1686,6 +1814,7 @@ window.addEventListener('hashchange', () => {
   if (location.hash.startsWith('#import=')) { decodeImportCode('MB1:' + location.hash.slice(8)).then((d) => restoreData(d)).catch((e) => toast(e.message)); return; }
   const r = location.hash.split('/')[1] || 'home';
   if (r !== 'ops' && lastRoute === 'ops') { UI.catFilter = ''; UI.search = ''; }
+  if (r !== 'period') { UI.periodCat = ''; UI.periodAll = false; }
   lastRoute = r; closeSheet(); render(); window.scrollTo(0, 0);
 });
 
