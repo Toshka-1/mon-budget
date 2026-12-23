@@ -260,3 +260,10 @@ input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--accent);
 .bar .pace { position: absolute; top: -3px; bottom: -3px; width: 2px; background: var(--text-2); border-radius: 1px; }
 .cbar .bar { overflow: visible; }
 .cbar .bar > span { overflow: hidden; }
+
+.cap-bar { display: flex; gap: 2px; height: 10px; background: var(--surface-2); border-radius: 5px; overflow: hidden; margin-top: 8px; }
+.cap-bar > span { display: block; height: 100%; background: var(--accent); }
+.cap-bar > .fix { background: var(--series-4); }
+.cap-bar > .over { background: var(--bad); }
+.cap-row { border-bottom: 1px solid var(--border) !important; }
+.cap-row .t1 { white-space: normal; }
