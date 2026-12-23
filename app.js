@@ -1,7 +1,7 @@
 'use strict';
 /* Mon Budget — appli de suivi de budget, 100 % locale (IndexedDB). */
 
-const APP_VERSION = '1.6.0';
+const APP_VERSION = '1.7.0';
 const DATA_VERSION = 1;
 
 /* ============================== Utilitaires ============================== */
@@ -718,7 +718,7 @@ function openTxSheet(tx, preset = {}) {
         let saved = tx;
         if (editing) Object.assign(tx, data); else { saved = { id: uid(), source: 'manual', ...data }; S.transactions.push(saved); }
         syncTripItem(saved, prevTrip, !editing);
-        await save(); closeSheet(); render(); toast((editing ? 'Modifié' : 'Ajouté ✓') + budgetAlertAfterAdd(saved.categoryId, monthOf(saved.date)));
+        await save(); closeSheet(); render(); toast((editing ? 'Modifié' : 'Ajouté ✓') + budgetAlertAfterAdd(saved.categoryId, monthOf(saved.date)) + capAlertAfterAdd(saved));
       }));
       if (editing) $('[data-a=del]', sh).onclick = () => confirmSheet('Supprimer ?', 'Cette opération sera supprimée définitivement.', 'Supprimer', async () => { S.transactions = S.transactions.filter((t) => t !== tx); for (const tr of S.trips) if (tr.items) tr.items = tr.items.filter((i) => i.txId !== tx.id); await save(); render(); toast('Supprimé'); });
       if (!editing) setTimeout(() => amountEl.focus(), 250);
@@ -883,7 +883,7 @@ ROUTES.more = () => {
   setTitle('Plus');
   const items = [
     ['#/trips', '✈️', 'Voyages', 'Budgets et coûts de chaque voyage'],
-    ['#/periods', '🌎', 'Séjours', 'Argentine… : gagné, dépensé, mis de côté sur la période'],
+    ['#/periods', '🌎', 'Séjours', 'Argentine… : budget du mois, gagné, dépensé, mis de côté'],
     ['#/split', '👥', 'Partage des frais', 'Qui a payé quoi, qui doit combien'],
     ['#/wealth', '📈', 'Patrimoine & placements', 'Livret A, PEA, assurance vie…'],
     ['#/insights', '💡', 'Analyses & conseils', 'Où économiser, comment mieux placer'],
@@ -1425,9 +1425,110 @@ function homePeriod() {
 }
 function periodHomeCard() {
   const p = homePeriod(); if (!p) return '';
-  const t = totals(periodTx(p));
+  const t = totals(periodTx(p)); const cm = curMonth();
+  const cap = !p.budget || (p.end && p.end < todayISO()) ? '' : `<div style="margin-top:10px">${p.start > todayISO() ? capHTML(capPreview(p)) : `<div class="small"><b>🎯 ${monthLabel(cm)}</b></div>${capHTML(capMonth(p, cm))}`}</div>`;
   return `<a class="card" href="#/period/${p.id}" style="display:block;color:inherit"><h2><span>${esc(p.icon || '🌎')} ${esc(p.name)}</span><span class="chev">›</span></h2>
-    <div class="muted small">${periodDates(p)} · <b>${periodPhase(p)}</b></div>${t.inc || t.exp ? periodStatsHTML(t) : '<div class="muted small" style="margin-top:6px">Tout ce que tu gagnes et dépenses pendant le séjour sera compté ici.</div>'}</a>`;
+    <div class="muted small">${periodDates(p)} · <b>${periodPhase(p)}</b></div>${cap}${t.inc || t.exp ? periodStatsHTML(t) : '<div class="muted small" style="margin-top:6px">Tout ce que tu gagnes et dépenses pendant le séjour sera compté ici.</div>'}</a>`;
+}
+/* Compteur mensuel d'un séjour : budget du mois, charges fixes comprises.
+   p.charges = { clé: true|false } garde les choix faits dans « Ce qui compte » ; sans choix, tout compte sauf l'épargne.
+   Clés : 'r:<id>' opération récurrente, 's:<libellé>' abonnement détecté, 'trips' dépenses de voyages. */
+const TRIPS_KEY = 'trips';
+function capCharges() {
+  const rec = S.recurring.filter((r) => r.active && cat(r.categoryId).type !== 'income')
+    .map((r) => ({ key: 'r:' + r.id, label: r.label, amount: r.amount, icon: cat(r.categoryId).icon, type: cat(r.categoryId).type, rec: r }));
+  const subs = detectSubscriptions().filter((x) => x.active && !x.fixed)
+    .map((x) => ({ key: 's:' + x.key, label: x.label, amount: x.monthly, icon: cat(x.categoryId).icon, type: 'expense', sub: x }));
+  return [...rec, ...subs];
+}
+function capCounts(p, key, type = 'expense') { const v = (p.charges || {})[key]; return v === undefined ? type === 'expense' : v; }
+function capMonth(p, mk) {
+  const cm = curMonth(); const charges = capCharges();
+  const subKeys = new Set(detectSubscriptions().filter((x) => !x.fixed).map((x) => x.key));
+  const fixed = new Map(); const seen = new Set(); let spent = 0;
+  for (const t of txOfMonth(mk)) {
+    const type = txType(t); if (type === 'income') continue;
+    const sk = subKey(t.label) || t.categoryId;
+    const key = t.recurringId ? 'r:' + t.recurringId : type === 'expense' && subKeys.has(sk) ? 's:' + sk : null;
+    if (key) seen.add(key);
+    // Une dépense d'avant le départ rattachée à la main (billet d'avion…) n'entame pas le budget du mois
+    if (!inPeriod(t, p) || t.date < p.start) continue;
+    if (key) {
+      if (!capCounts(p, key, type)) continue;
+      const f = fixed.get(key) || { key, label: t.label, icon: cat(t.categoryId).icon, amount: 0, paid: true };
+      f.amount = round2(f.amount + t.amount); fixed.set(key, f);
+    } else if (type === 'expense') {
+      if ((t.tripId || t.categoryId === 'voyages') && !capCounts(p, TRIPS_KEY)) continue;
+      spent += t.amount;
+    }
+  }
+  // Charges du mois en cours pas encore passées : déjà retirées du reste
+  if (mk === cm) for (const c of charges) {
+    if (seen.has(c.key) || !capCounts(p, c.key, c.type)) continue;
+    if (c.rec && ((c.rec.lastApplied || '') >= mk || (c.rec.startMonth || mk) > mk)) continue;
+    const day = c.rec ? c.rec.day || 1 : +c.sub.lastDate.slice(8);
+    const date = mk + '-' + pad(Math.min(day, daysInMonth(mk)));
+    if (date < p.start || (p.end && date > p.end)) continue;
+    fixed.set(c.key, { key: c.key, label: c.label, icon: c.icon, amount: c.amount, paid: false });
+  }
+  const list = [...fixed.values()].sort((a, b) => b.amount - a.amount);
+  const fix = round2(sum(list, (f) => f.amount)); spent = round2(spent);
+  return { budget: p.budget, list, fix, spent, left: round2(p.budget - fix - spent) };
+}
+/* Avant le départ : ce qu'il restera un mois normal */
+function capPreview(p) {
+  const list = capCharges().filter((c) => capCounts(p, c.key, c.type)).map((c) => ({ ...c, paid: null })).sort((a, b) => b.amount - a.amount);
+  const fix = round2(sum(list, (c) => c.amount));
+  return { budget: p.budget, list, fix, spent: 0, left: round2(p.budget - fix), preview: true };
+}
+function capHTML(c) {
+  const over = c.left < 0; const w = (v) => Math.min(100, (v / Math.max(c.budget, c.fix + c.spent)) * 100);
+  return `<div class="muted small">${over ? 'Dépassé de' : c.preview ? 'Il te restera chaque mois' : 'Il te reste'}</div>
+    <div class="hero ${over ? 'neg' : ''}">${eur(Math.abs(c.left))}<span class="muted small" style="font-weight:500;letter-spacing:0"> sur ${c.budget % 1 ? eur(c.budget) : eur0(c.budget)}</span></div>
+    <div class="cap-bar"><span class="fix" style="width:${w(c.fix)}%"></span><span class="${over ? 'over' : ''}" style="width:${w(c.spent)}%"></span></div>
+    <div class="legend" style="margin:8px 0 0"><span><i style="background:var(--series-4)"></i>Charges fixes <b class="num">${eur(c.fix)}</b></span>${c.preview ? '' : `<span><i style="background:${over ? 'var(--bad)' : 'var(--accent)'}"></i>Dépensé en plus <b class="num">${eur(c.spent)}</b></span>`}</div>`;
+}
+function capAlertAfterAdd(t) {
+  const p = activePeriod(); if (!p || !p.budget || txType(t) !== 'expense' || monthOf(t.date) !== curMonth() || !inPeriod(t, p)) return '';
+  const c = capMonth(p, curMonth());
+  return c.left < 0 ? ` · ⚠️ ${p.name} : dépassé de ${eur(-c.left)}` : ` · ${p.name} : reste ${eur(c.left)} ce mois-ci`;
+}
+function capSheet(p) {
+  const charges = capCharges(); const choice = { ...(p.charges || {}) }; const tmp = { ...p, charges: choice };
+  const row = (key, icon, t1, t2, amt, on) => `<li><label class="row wrap cap-row"><input type="checkbox" data-cap="${esc(key)}" ${on ? 'checked' : ''}><span class="emoji">${icon}</span><span class="main"><div class="t1">${esc(t1)}</div><div class="t2">${t2}</div></span>${amt != null ? `<span class="amt">${eur(amt)}</span>` : ''}</label></li>`;
+  openSheet(`<div class="sheet-head"><button data-a="x">Annuler</button><h3>Ce qui compte</h3><button data-a="ok">OK</button></div>
+    <p class="small muted">Coche ce qui doit être retiré de ton budget du mois. Ce que tu décoches n'est plus compté du tout dans le compteur, mais reste dans tes opérations.</p>
+    <div class="kv"><span>Charges fixes cochées</span><b class="num" id="capFix"></b></div>
+    <div class="kv"><span>Reste pour le mois</span><b class="num" id="capLeft"></b></div>
+    <ul class="list" style="margin-top:8px">${charges.map((c) => row(c.key, c.icon, c.label, c.rec ? `Récurrente, le ${c.rec.day} du mois${c.type === 'transfer' ? ' · épargne' : ''}` : `Abonnement repéré · dernier le ${shortDate(c.sub.lastDate)}`, c.amount, capCounts(p, c.key, c.type))).join('')}
+      ${row(TRIPS_KEY, '✈️', 'Dépenses de voyages', 'Catégorie Voyages ou rattachées à un voyage', null, capCounts(p, TRIPS_KEY))}</ul>
+    <p class="small muted">Une charge manque ou son montant a changé ? <a href="#/recurring">Opérations récurrentes ›</a></p>
+    <button class="btn primary block" data-a="ok">Enregistrer</button>`, (sh) => {
+    const upd = () => { const c = capPreview(tmp); $('#capFix', sh).textContent = eur(c.fix); $('#capLeft', sh).textContent = signed(c.left).replace('+', ''); $('#capLeft', sh).className = 'num ' + (c.left < 0 ? 'neg' : ''); };
+    upd();
+    $$('[data-cap]', sh).forEach((el) => (el.onchange = () => { choice[el.dataset.cap] = el.checked; upd(); }));
+    $('[data-a=x]', sh).onclick = closeSheet;
+    $$('[data-a=ok]', sh).forEach((b) => (b.onclick = async () => { p.charges = choice; await save(); closeSheet(); render(); toast('Enregistré ✓'); }));
+  });
+}
+function capCard(p) {
+  if (!p.start) return '';
+  if (!p.budget) return p.end && p.end < todayISO() ? '' : `<div class="card"><h2><span>🎯 Budget du mois</span></h2><p class="small muted" style="margin:0">Fixe une somme par mois, charges fixes comprises, pour voir ce qu'il te reste.</p><button class="btn small primary" id="capSet" style="margin-top:10px">Fixer mon budget</button></div>`;
+  const cm = curMonth(); const first = p.start.slice(0, 7); const last = p.end && p.end.slice(0, 7) < cm ? p.end.slice(0, 7) : cm;
+  const started = p.start <= todayISO();
+  const mk = UI.capMonth && UI.capMonth >= first && UI.capMonth <= last ? UI.capMonth : last;
+  const c = started ? capMonth(p, mk) : capPreview(p);
+  const nav = (d, on, lab) => `<button data-capnav="${d}" data-m="${mk}" aria-label="${lab}" ${on ? '' : 'disabled style="opacity:.3"'}>${d < 0 ? '‹' : '›'}</button>`;
+  return `<div class="card"><h2><span>🎯 Budget du mois</span><a href="#" id="capEdit">Ce qui compte ›</a></h2>
+    ${started ? `<div class="month-nav">${nav(-1, mk > first, 'Mois précédent')}<span class="m">${monthLabel(mk)}</span>${nav(1, mk < last, 'Mois suivant')}</div>` : ''}
+    ${capHTML(c)}
+    ${c.list.length ? `<details style="margin-top:10px"><summary class="small muted">Détail des charges fixes (${c.list.length})</summary>${c.list.map((f) => `<div class="kv"><span>${f.icon} ${esc(f.label)}${f.paid === false ? ' <span class="muted small">à venir</span>' : ''}</span><b class="num">${eur(f.amount)}</b></div>`).join('')}</details>` : ''}
+  </div>`;
+}
+function bindCapCard(p) {
+  const e = $('#capEdit'); if (e) e.onclick = (ev) => { ev.preventDefault(); capSheet(p); };
+  const s = $('#capSet'); if (s) s.onclick = () => { periodSheet(p); $('#pBudget').focus(); };
+  $$('[data-capnav]').forEach((b) => (b.onclick = () => { UI.capMonth = addMonths(b.dataset.m, +b.dataset.capnav); render(); }));
 }
 ROUTES.periods = () => {
   setTitle('Séjours', '#/more');
@@ -1446,7 +1547,7 @@ function periodSheet(p) {
     <label class="field"><span>Nom</span><input class="input" id="pName" value="${esc(p ? p.name : '')}" placeholder="Ex. Argentine"></label></div>
     <div class="inline-fields"><label class="field"><span>Début</span><input class="input" type="date" id="pStart" value="${p ? p.start || '' : ''}"></label>
     <label class="field"><span>Fin</span><input class="input" type="date" id="pEnd" value="${p ? p.end || '' : ''}"></label></div>
-    <label class="field"><span>Budget dépenses par mois (€, facultatif)</span><input class="input" id="pBudget" inputmode="decimal" value="${p && p.budget ? String(p.budget).replace('.', ',') : ''}" placeholder="Aucun"></label>
+    <label class="field"><span>Budget par mois, charges fixes comprises (€, facultatif)</span><input class="input" id="pBudget" inputmode="decimal" value="${p && p.budget ? String(p.budget).replace('.', ',') : ''}" placeholder="Aucun"></label>
     <p class="small muted">Toutes les opérations datées entre le début et la fin seront comptées dans ce séjour, automatiquement.</p>
     <button class="btn primary block" data-a="ok">${ed ? 'Enregistrer' : 'Créer'}</button>
     ${ed ? '<button class="btn danger block" data-a="del" style="margin-top:8px">Supprimer le séjour</button>' : ''}`, (sh) => {
@@ -1489,7 +1590,6 @@ ROUTES.period = (id) => {
   const avgExpNoTrip = totals(txs.filter(noTrip)).exp / elapsedMonths;
   const exp = byCategory(txs, 'expense'); const inc = byCategory(txs, 'income');
   const maxE = exp.length ? exp[0].v : 1; const maxI = inc.length ? inc[0].v : 1;
-  const cm = curMonth(); const monthExp = totals(txs.filter((x) => monthOf(x.date) === cm)).exp;
   const bar = (c, max, total) => `<div class="cbar" data-pcat="${c.id}"><div class="top"><span class="name">${cat(c.id).icon} ${esc(cat(c.id).name)}</span><span class="num"><b>${eur(c.v)}</b></span></div><div class="bar"><span style="width:${(c.v / max) * 100}%"></span></div><div class="sub"><span>${Math.round((c.v / (total || 1)) * 100)} %</span><span>${eur0(c.v / elapsedMonths)}/mois</span></div></div>`;
   const filt = UI.periodCat && txs.some((x) => x.categoryId === UI.periodCat) ? UI.periodCat : '';
   const shown = filt ? txs.filter((x) => x.categoryId === filt) : txs;
@@ -1497,6 +1597,7 @@ ROUTES.period = (id) => {
     <div class="card"><div class="muted small">${periodDates(p)} · <b>${periodPhase(p)}</b></div>
       ${periodStatsHTML(t)}
       <div class="btn-row"><button class="btn small" id="pAddInc">+ Revenu</button><button class="btn small primary" id="pAddExp">+ Dépense</button></div></div>
+    ${capCard(p)}
     ${started && txs.length ? `<div class="card"><h2><span>Par mois en moyenne</span></h2>
       <div class="kv"><span>Revenus</span><b class="num">${eur0(avgInc)}</b></div>
       <div class="kv"><span>Dépenses</span><b class="num">${eur0(avgExp)}</b></div>
@@ -1504,7 +1605,6 @@ ROUTES.period = (id) => {
       ${beforeExp > 0 && avgExpNoTrip > 0 ? `<p class="small" style="margin:10px 0 0">${avgExpNoTrip <= beforeExp ? '📉' : '📈'} Hors voyages, tu dépenses <b>${eur0(avgExpNoTrip)}/mois</b>, soit <b>${Math.abs(Math.round((avgExpNoTrip / beforeExp - 1) * 100))} % ${avgExpNoTrip <= beforeExp ? 'de moins' : 'de plus'}</b> qu'avant ton départ (${eur0(beforeExp)}/mois).</p>` : ''}
       ${ongoing && totalMonths ? `<p class="small muted" style="margin:6px 0 0">À ce rythme, sur tout le séjour : environ <b>${eur0(avgInc * totalMonths)}</b> gagnés, <b>${eur0(avgExp * totalMonths)}</b> dépensés, soit <b class="${avgInc >= avgExp ? 'pos' : 'neg'}">${signed((avgInc - avgExp) * totalMonths, true)}</b>.</p>` : ''}
     </div>` : ''}
-    ${p.budget && ongoing ? `<div class="card"><h2><span>🎯 Budget de ${MONTHS[+cm.slice(5) - 1]}</span></h2>${budgetBar({ c: { id: '', icon: '', name: 'Dépenses du séjour', budget: p.budget }, spent: monthExp, ratio: monthExp / p.budget }, new Date().getDate() / daysInMonth(cm))}</div>` : ''}
     ${exp.length ? `<div class="section-title">Dépenses par catégorie</div><div class="card">${exp.map((c) => bar(c, maxE, t.exp)).join('')}</div>` : ''}
     ${inc.length ? `<div class="section-title">Revenus par source</div><div class="card">${inc.map((c) => bar(c, maxI, t.inc)).join('')}</div>` : ''}
     ${months.length > 1 ? `<div class="section-title">Mois par mois</div><div class="card"><div class="table-wrap"><table class="grid-table"><thead><tr><th>Mois</th><th>Revenus</th><th>Dépenses</th><th>Solde</th></tr></thead><tbody>
@@ -1513,7 +1613,7 @@ ROUTES.period = (id) => {
     <div class="section-title">${filt ? `${cat(filt).icon} ${esc(cat(filt).name)} (${shown.length}) · <a href="#" id="pClear">tout voir</a>` : `Opérations du séjour (${txs.length})`}</div>
     <div class="card" style="padding:4px 16px">${shown.length ? `<ul class="list">${shown.slice(0, UI.periodAll ? 9999 : 20).map(txRow).join('')}</ul>${shown.length > 20 && !UI.periodAll ? '<button class="btn block small" id="pAll" style="margin:8px 0">Tout afficher</button>' : ''}` : `<p class="muted">${started ? 'Aucune opération pour l’instant.' : 'Les opérations datées pendant le séjour apparaîtront ici automatiquement.'}</p>`}</div>
     <p class="muted small">Les opérations datées entre le début et la fin du séjour sont comptées ici, et restent aussi dans ton budget habituel. Pour compter une dépense faite avant le départ (billet d'avion, caution…), ouvre-la et choisis ce séjour dans le champ « Séjour ».</p>`;
-  bindTxRows();
+  bindTxRows(); bindCapCard(p);
   const preset = { periodId: ongoing ? '' : p.id };
   $('#pAddExp').onclick = () => openTxSheet(null, { type: 'expense', ...preset });
   $('#pAddInc').onclick = () => openTxSheet(null, { type: 'income', ...preset });
@@ -1814,7 +1914,7 @@ window.addEventListener('hashchange', () => {
   if (location.hash.startsWith('#import=')) { decodeImportCode('MB1:' + location.hash.slice(8)).then((d) => restoreData(d)).catch((e) => toast(e.message)); return; }
   const r = location.hash.split('/')[1] || 'home';
   if (r !== 'ops' && lastRoute === 'ops') { UI.catFilter = ''; UI.search = ''; }
-  if (r !== 'period') { UI.periodCat = ''; UI.periodAll = false; }
+  if (r !== 'period') { UI.periodCat = ''; UI.periodAll = false; UI.capMonth = ''; }
   lastRoute = r; closeSheet(); render(); window.scrollTo(0, 0);
 });
 
