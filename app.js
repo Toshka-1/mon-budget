@@ -1,7 +1,7 @@
 'use strict';
 /* Mon Budget — appli de suivi de budget, 100 % locale (IndexedDB). */
 
-const APP_VERSION = '1.7.0';
+const APP_VERSION = '1.7.1';
 const DATA_VERSION = 1;
 
 /* ============================== Utilitaires ============================== */
@@ -154,6 +154,14 @@ function migrate(st) {
   st = { ...base, ...st };
   st.settings = { ...base.settings, ...(st.settings || {}) };
   for (const c of base.categories) if (!st.categories.find((x) => x.id === c.id)) st.categories.push(c);
+  // Charges arrêtées : retirées une seule fois des récurrences et des abonnements repérés
+  if (!st.settings.stopInit) {
+    const re = /GAME ?PASS|OPTION INTERNATIONALE/; const hit = (x) => re.test(normalize(x.label));
+    st.settings.stopped = { ...(st.settings.stopped || {}) };
+    for (const x of [...st.recurring, ...st.transactions].filter(hit)) st.settings.stopped[subKey(x.label)] = '2026-12-24';
+    st.recurring = st.recurring.filter((x) => !hit(x));
+    st.settings.stopInit = true;
+  }
   st.version = DATA_VERSION;
   return st;
 }
@@ -1117,11 +1125,18 @@ ROUTES.budgets = () => {
 const SUB_EXCLUDE = ['courses', 'cash', 'voyages', 'cadeaux', 'repas', 'divers', 'sorties', 'shopping', 'transport', 'paris'];
 const median = (a) => { const s = [...a].sort((x, y) => x - y); const m = Math.floor(s.length / 2); return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
 const subKey = (label) => normalize(label).replace(/[0-9]/g, ' ').replace(/[^A-Z ]/g, ' ').replace(/\s+/g, ' ').trim();
+/* Charge résiliée : plus de récurrence, et ses anciens paiements ne servent plus à la repérer. L'historique ne change pas.
+   settings.stopped = { libellé : date d'arrêt } ; un réabonnement sera repéré par ses nouveaux paiements. */
+function stopCharge(key) {
+  (S.settings.stopped = S.settings.stopped || {})[key] = todayISO();
+  S.recurring = S.recurring.filter((r) => subKey(r.label) !== key);
+}
 function detectSubscriptions() {
-  const groups = new Map(); const ignored = S.settings.subIgnore || [];
+  const groups = new Map(); const ignored = S.settings.subIgnore || []; const stopped = S.settings.stopped || {};
   for (const t of S.transactions) {
     if (txType(t) !== 'expense' || SUB_EXCLUDE.includes(t.categoryId)) continue;
     const key = subKey(t.label) || t.categoryId;
+    if (stopped[key] && t.date <= stopped[key]) continue;
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(t);
   }
@@ -1153,7 +1168,7 @@ ROUTES.subs = () => {
     <span style="text-align:right"><div class="amt">${eur(s.monthly)}</div><div class="t2 muted small">${eur0(s.monthly * 12)}/an</div></span></li>`;
   view().innerHTML = `
     <div class="card"><div class="muted small">Total de ce qui revient chaque mois</div><div class="hero">${eur(tot)}<span class="muted small" style="font-weight:500"> /mois</span></div><div class="muted">soit ${eur0(tot * 12)} par an</div></div>
-    <p class="muted small">Détectés automatiquement : même libellé, au moins 2 mois de suite, montant stable. Touche une ligne si ce n'est pas un abonnement.</p>
+    <p class="muted small">Détectés automatiquement : même libellé, au moins 2 mois de suite, montant stable. Touche une ligne si tu l'as résilié ou si ce n'est pas un abonnement.</p>
     ${subs.length ? `<div class="section-title">Abonnements</div><div class="card" style="padding:4px 16px"><ul class="list">${subs.map(row).join('')}</ul></div>` : ''}
     ${fixed.length ? `<div class="section-title">Prélèvements fixes</div><div class="card" style="padding:4px 16px"><ul class="list">${fixed.map(row).join('')}</ul></div>` : ''}
     ${old.length ? `<div class="section-title">Plus vus récemment (résiliés ?)</div><div class="card" style="padding:4px 16px"><ul class="list">${old.map(row).join('')}</ul></div>` : ''}
@@ -1163,9 +1178,10 @@ ROUTES.subs = () => {
     const s = all.find((x) => x.key === el.dataset.sub);
     openSheet(`<div class="sheet-head"><h3>${esc(s.label)}</h3><button data-a="x">Fermer</button></div>
       <div class="kv"><span>Montant mensuel</span><b>${eur(s.monthly)}</b></div><div class="kv"><span>Coût annuel</span><b>${eur(s.monthly * 12)}</b></div><div class="kv"><span>Vu</span><b>${s.count} mois</b></div>
-      <div class="btn-row" style="flex-direction:column"><button class="btn" data-a="ops">Voir les opérations</button><button class="btn danger" data-a="ign">Ce n'est pas un abonnement</button></div>`, (sh) => {
+      <div class="btn-row" style="flex-direction:column"><button class="btn" data-a="ops">Voir les opérations</button><button class="btn danger" data-a="stop">C'est résilié, je ne paie plus</button><button class="btn danger" data-a="ign">Ce n'est pas un abonnement</button></div>`, (sh) => {
       $('[data-a=x]', sh).onclick = closeSheet;
       $('[data-a=ops]', sh).onclick = () => { closeSheet(); UI.search = s.label; location.hash = '#/ops'; };
+      $('[data-a=stop]', sh).onclick = async () => { stopCharge(s.key); await save(); closeSheet(); render(); toast(s.label + ' retiré ✓'); };
       $('[data-a=ign]', sh).onclick = async () => { (S.settings.subIgnore = S.settings.subIgnore || []).push(s.key); await save(); closeSheet(); render(); toast('Masqué'); };
     });
   }));
@@ -1816,7 +1832,7 @@ function recSheet(r) {
       else S.recurring.push({ id: uid(), active: true, startMonth: $('#rStart', sh).value || curMonth(), lastApplied: null, ...data });
       const n = applyRecurring(); await save(); closeSheet(); render(); if (n) toast(n + ' opération(s) ajoutée(s)');
     };
-    if (ed) $('[data-a=del]', sh).onclick = () => confirmSheet('Supprimer ?', 'Les opérations déjà créées restent dans ton historique.', 'Supprimer', async () => { S.recurring = S.recurring.filter((x) => x !== r); await save(); render(); });
+    if (ed) $('[data-a=del]', sh).onclick = () => confirmSheet('Supprimer ?', 'Les opérations déjà créées restent dans ton historique.', 'Supprimer', async () => { S.recurring = S.recurring.filter((x) => x !== r); if (!S.recurring.some((x) => subKey(x.label) === subKey(r.label))) stopCharge(subKey(r.label)); await save(); render(); });
   });
 }
 
