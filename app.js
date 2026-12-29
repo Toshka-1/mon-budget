@@ -1,7 +1,7 @@
 'use strict';
 /* Mon Budget — appli de suivi de budget, 100 % locale (IndexedDB). */
 
-const APP_VERSION = '1.7.1';
+const APP_VERSION = '1.8.0';
 const DATA_VERSION = 1;
 
 /* ============================== Utilitaires ============================== */
@@ -145,7 +145,7 @@ function defaultState() {
 }
 
 let S = null; // état courant
-const UI = { month: curMonth(), recapMonth: curMonth(), search: '', catFilter: '' };
+const UI = { month: curMonth(), recapMonth: curMonth(), search: '', catFilter: '', tripTab: 'budget' };
 
 async function save() { await Store.set('state', S); }
 
@@ -161,6 +161,12 @@ function migrate(st) {
     for (const x of [...st.recurring, ...st.transactions].filter(hit)) st.settings.stopped[subKey(x.label)] = '2026-12-24';
     st.recurring = st.recurring.filter((x) => !hit(x));
     st.settings.stopInit = true;
+  }
+  // Voyage à Bali : onglet des remboursements d'Emma activé une seule fois
+  if (!st.settings.companionInit) {
+    const bali = st.trips.filter((t) => /BALI/.test(normalize(t.name)));
+    for (const t of bali) if (!t.companion) t.companion = 'Emma';
+    if (bali.length) st.settings.companionInit = true;
   }
   st.version = DATA_VERSION;
   return st;
@@ -924,7 +930,7 @@ function syncTripItem(tx, prevTripId, isNew) {
   const tr = S.trips.find((t) => t.id === tx.tripId); if (!tr) return;
   tr.items = tr.items || [];
   const it = tr.items.find((i) => i.txId === tx.id);
-  if (it) { it.amount = tx.amount; it.label = tx.label || it.label; it.status = 'paye'; return; }
+  if (it) { it.amount = tx.amount; it.label = tx.label || it.label; it.status = 'paye'; syncShareTx(it); return; }
   if (!isNew && prevTripId === tx.tripId) return; // ancienne dépense déjà comptée dans le budget du voyage
   tr.items.push({ id: uid(), cat: guessTripCat(tx.label), label: tx.label || 'Dépense', amount: tx.amount, note: 'Payé le ' + shortDate(tx.date), status: 'paye', txId: tx.id });
 }
@@ -985,12 +991,13 @@ function editTripSheet(trip) {
     <label class="field"><span>Nom</span><input class="input" id="tName" value="${esc(trip ? trip.name : '')}" placeholder="Ex. Japon 2027"></label>
     <div class="inline-fields"><label class="field"><span>Départ</span><input class="input" type="date" id="tStart" value="${trip ? trip.start || '' : ''}"></label>
     <label class="field"><span>Retour</span><input class="input" type="date" id="tEnd" value="${trip ? trip.end || '' : ''}"></label></div>
+    <label class="field"><span>Avec qui ? (pour suivre ses remboursements, facultatif)</span><input class="input" id="tWith" value="${esc(trip ? trip.companion || '' : '')}" placeholder="Un prénom"></label>
     <button class="btn primary block" data-a="ok">${ed ? 'Enregistrer' : 'Créer'}</button>
     ${ed ? '<button class="btn danger block" data-a="del" style="margin-top:8px">Supprimer le voyage</button>' : ''}`, (sh) => {
     $('[data-a=x]', sh).onclick = closeSheet;
     $('[data-a=ok]', sh).onclick = async () => {
       const name = $('#tName', sh).value.trim(); if (!name) return toast('Donne un nom au voyage');
-      const data = { name, start: $('#tStart', sh).value || null, end: $('#tEnd', sh).value || null };
+      const data = { name, start: $('#tStart', sh).value || null, end: $('#tEnd', sh).value || null, companion: $('#tWith', sh).value.trim() };
       if (ed) Object.assign(trip, data); else { trip = { id: uid(), items: [], ...data }; S.trips.push(trip); }
       await save(); closeSheet(); location.hash = '#/trip/' + trip.id; render();
     };
@@ -1003,11 +1010,14 @@ ROUTES.trip = (id) => {
   setTitle(trip.name, '#/trips');
   $('#topRight').innerHTML = '<button class="btn small" id="editTrip">Modifier</button>';
   $('#editTrip').onclick = () => editTripSheet(trip);
+  const tabs = trip.companion ? `<div class="seg" style="margin-bottom:12px"><button data-trip-tab="budget" class="${UI.tripTab !== 'share' ? 'on' : ''}">✈️ Budget</button><button data-trip-tab="share" class="${UI.tripTab === 'share' ? 'on' : ''}">🤝 ${esc(trip.companion)}</button></div>` : '';
+  const bindTabs = () => $$('[data-trip-tab]').forEach((b) => (b.onclick = () => { UI.tripTab = b.dataset.tripTab; render(); window.scrollTo(0, 0); }));
+  if (trip.companion && UI.tripTab === 'share') { renderTripShare(trip, tabs); bindTabs(); return; }
   const s = tripStats(trip);
   const groups = TRIP_CATS.map((c) => ({ c, items: (trip.items || []).filter((i) => (i.cat || 'autre') === c.id) })).filter((g) => g.items.length);
   const dl = upcomingDeadlines(60).filter((x) => x.tr === trip);
   const nDays = trip.start && trip.end ? daysUntil(trip.end) - daysUntil(trip.start) + 1 : 0;
-  view().innerHTML = `
+  view().innerHTML = `${tabs}
     <div class="card"><div class="muted small">${tripWhen(trip)}</div>
       <div class="hero small" style="margin-top:6px">${eur0(s.planned)} <span class="muted small" style="font-weight:500">de budget total</span></div>
       <div class="stats"><div class="stat"><div class="label">✅ Payé</div><div class="value">${eur0(s.paid)}</div></div><div class="stat"><div class="label">🟡 Réservé, à payer</div><div class="value">${eur0(s.reserved)}</div></div><div class="stat"><div class="label">⚪ À réserver</div><div class="value">${eur0(s.toBook)}</div></div></div>
@@ -1019,10 +1029,102 @@ ROUTES.trip = (id) => {
     ${groups.length ? groups.map((g) => `<div class="card" style="padding:8px 16px"><h2 style="margin:6px 0"><span>${g.c.icon} ${g.c.name}</span><span class="num">${eur(sum(g.items, (i) => i.amount))}</span></h2><ul class="list">
       ${g.items.map((i) => { const st = ITEM_STATUS[itemStatus(i)]; const sub = [st.label, i.deadline && itemStatus(i) !== 'paye' ? '⏰ ' + shortDate(i.deadline) : '', i.note ? esc(i.note) : ''].filter(Boolean).join(' · '); return `<li class="row" data-item="${i.id}"><span class="emoji" title="${st.label}" aria-label="${st.label}">${st.icon}</span><span class="main"><div class="t1">${esc(i.label)}</div><div class="t2">${sub}</div></span><span class="amt">${eur(i.amount)}</span></li>`; }).join('')}</ul></div>`).join('') : '<div class="card"><p class="muted" style="margin:0">Ajoute ce que tu prévois (vols, hôtels, activités…) avec leur statut : prévu, réservé ou payé. Le total te donne le coût du voyage.</p></div>'}
     <p class="muted small">Quand tu passes un poste en « Payé », il peut aussi être ajouté à tes dépenses du mois. Une dépense saisie avec le bouton + et ce voyage choisi apparaît ici toute seule.</p>`;
+  bindTabs();
   $('#addItem').onclick = () => itemSheet(trip);
   $('#addSpent').onclick = () => itemSheet(trip, null, 'paye');
   $$('[data-item]').forEach((el) => (el.onclick = () => itemSheet(trip, trip.items.find((i) => i.id === el.dataset.item))));
 };
+/* ---------- Voyage à deux : ce que l'autre rembourse, ou ce qui est offert ----------
+   trip.companion = prénom ; item.share = { status, amount?, txId? }.
+   Sans amount, sa part est la moitié du poste et suit son montant. txId = revenu « Remboursements » créé par l'appli. */
+const SHARE_STATUS = {
+  attente: { icon: '⏳', label: 'À venir', long: 'Va me rembourser' },
+  rembourse: { icon: '✅', label: 'Remboursé', long: 'M’a remboursé' },
+  offert: { icon: '🎁', label: 'Offert', long: 'J’offre' },
+  perso: { icon: '👤', label: 'Pour moi seul', long: 'Pour moi seul' },
+};
+const shareStatus = (i) => (i.share && SHARE_STATUS[i.share.status] ? i.share.status : null);
+const sharePart = (i) => (i.share && i.share.amount != null ? Math.min(i.share.amount, i.amount) : round2(i.amount / 2));
+const shareTx = (i) => (i.share && i.share.txId ? S.transactions.find((t) => t.id === i.share.txId) : null);
+function syncShareTx(item) { const tx = shareTx(item); if (tx) tx.amount = sharePart(item); }
+function tripShareStats(trip) {
+  const of = (k) => (trip.items || []).filter((i) => shareStatus(i) === k);
+  const tot = (k) => round2(sum(of(k), sharePart));
+  const back = tot('rembourse'), due = tot('attente');
+  return { back, due, gift: tot('offert'), todo: of(null), net: round2(tripStats(trip).planned - back - due) };
+}
+function renderTripShare(trip, tabs) {
+  const who = esc(trip.companion); const st = tripShareStats(trip); const items = trip.items || [];
+  const row = (i) => {
+    const k = shareStatus(i);
+    return `<li class="row" data-share="${i.id}"><span class="emoji">${k ? SHARE_STATUS[k].icon : '❔'}</span><span class="main"><div class="t1">${esc(i.label)}</div><div class="t2">${k === 'perso' ? 'Rien à partager' : `sur ${eur(i.amount)}`}${shareTx(i) ? ' · 💳 en revenu' : ''}</div></span><span class="amt">${eur(k === 'perso' ? i.amount : sharePart(i))}</span></li>
+      ${k ? '' : `<li class="share-quick">${['rembourse', 'attente', 'offert'].map((q) => `<button class="btn small" data-quick="${q}" data-id="${i.id}">${SHARE_STATUS[q].icon} ${SHARE_STATUS[q].label}</button>`).join('')}</li>`}`;
+  };
+  const block = (k, title) => {
+    const list = items.filter((i) => shareStatus(i) === k); if (!list.length) return '';
+    return `<div class="card" style="padding:8px 16px"><h2 style="margin:6px 0"><span>${title}</span><span class="num">${eur(sum(list, k === 'perso' ? (i) => i.amount : sharePart))}</span></h2><ul class="list">${list.map(row).join('')}</ul></div>`;
+  };
+  view().innerHTML = `${tabs}
+    <div class="card"><div class="muted small">${who} doit encore te rembourser</div>
+      <div class="hero small" style="margin-top:6px">${eur(st.due)}</div>
+      <div class="stats"><div class="stat"><div class="label">✅ Reçu</div><div class="value">${eur0(st.back)}</div></div><div class="stat"><div class="label">⏳ À venir</div><div class="value">${eur0(st.due)}</div></div><div class="stat"><div class="label">🎁 Tu offres</div><div class="value">${eur0(st.gift)}</div></div></div>
+      <p class="small muted" style="margin:10px 0 0">Le voyage te coûte <b>${eur0(st.net)}</b> une fois tout remboursé${st.todo.length ? `, avant de trier les ${st.todo.length} poste${st.todo.length > 1 ? 's' : ''} restant${st.todo.length > 1 ? 's' : ''}` : ''}.</p></div>
+    ${items.length ? '' : '<div class="card"><p class="muted" style="margin:0">Ajoute d’abord des postes dans l’onglet Budget.</p></div>'}
+    ${block('attente', `⏳ ${who} va te rembourser`)}
+    ${block('rembourse', `✅ ${who} t’a remboursé`)}
+    ${block('offert', '🎁 Tu offres')}
+    ${block(null, '❔ À trier')}
+    ${block('perso', '👤 Pour toi seul')}
+    <p class="muted small">Les montants sont la part de ${who} : la moitié du poste par défaut. Touche un poste pour changer sa part ou son état.</p>`;
+  $$('[data-share]').forEach((el) => (el.onclick = () => shareSheet(trip, items.find((i) => i.id === el.dataset.share))));
+  $$('[data-quick]').forEach((el) => (el.onclick = async () => {
+    const i = items.find((x) => x.id === el.dataset.id);
+    i.share = { ...(i.share || {}), status: el.dataset.quick };
+    await save(); render(); toast(i.label + ' : ' + SHARE_STATUS[el.dataset.quick].label.toLowerCase() + ' ✓');
+  }));
+}
+function shareSheet(trip, item) {
+  let status = shareStatus(item); const linked = shareTx(item);
+  const fmt = (v) => String(v).replace('.', ',');
+  openSheet(`<div class="sheet-head"><button data-a="x">Annuler</button><h3>${esc(item.label)}</h3><span style="width:50px"></span></div>
+    <p class="muted small">Prix total : ${eur(item.amount)}</p>
+    <div class="chips" style="grid-template-columns:repeat(2,1fr);margin-bottom:14px">${['rembourse', 'attente', 'offert', 'perso'].map((k) => `<button class="chip ${k === status ? 'on' : ''}" data-ss="${k}"><span class="e">${SHARE_STATUS[k].icon}</span>${SHARE_STATUS[k].long}</button>`).join('')}</div>
+    <div id="shPartWrap"><label class="field"><span>Part de ${esc(trip.companion)} (€)</span><input class="input" id="shAmt" inputmode="decimal" value="${fmt(sharePart(item))}"></label>
+    <div class="btn-row" style="margin:0 0 14px"><button class="btn small" data-part="0.5">La moitié</button><button class="btn small" data-part="1">La totalité</button></div></div>
+    <label class="field" id="shTxWrap" style="gap:10px;align-items:center"><input type="checkbox" id="shTx"> <span style="margin:0">Ajouter aussi en revenu (Remboursements), si ce n’est pas déjà noté</span></label>
+    ${linked ? `<p class="small muted">💳 Compté dans tes revenus du ${shortDate(linked.date)}. Si tu changes l’état, ce revenu est retiré.</p>` : ''}
+    <button class="btn primary block" data-a="ok">Enregistrer</button>
+    ${status ? '<button class="btn block" data-a="reset" style="margin-top:8px">Remettre à trier</button>' : ''}`, (sh) => {
+    const upd = () => {
+      $('#shPartWrap', sh).style.display = status === 'perso' ? 'none' : 'block';
+      $('#shTxWrap', sh).style.display = status === 'rembourse' && !linked ? 'flex' : 'none';
+    };
+    const dropTx = () => { if (linked) S.transactions = S.transactions.filter((t) => t !== linked); };
+    upd();
+    $$('[data-ss]', sh).forEach((b) => (b.onclick = () => { status = b.dataset.ss; $$('[data-ss]', sh).forEach((x) => x.classList.toggle('on', x === b)); upd(); }));
+    $$('[data-part]', sh).forEach((b) => (b.onclick = () => { $('#shAmt', sh).value = fmt(round2(item.amount * +b.dataset.part)); }));
+    $('[data-a=x]', sh).onclick = closeSheet;
+    $('[data-a=ok]', sh).onclick = async () => {
+      if (!status) return toast('Choisis remboursé, à venir ou offert');
+      const share = { status };
+      if (status !== 'perso') {
+        const a = parseAmount($('#shAmt', sh).value);
+        if (a == null || a < 0) return toast('Indique sa part');
+        if (a > item.amount) return toast('Sa part dépasse le prix total');
+        if (round2(a) !== round2(item.amount / 2)) share.amount = round2(a);
+      }
+      if (linked && status === 'rembourse') share.txId = linked.id; else dropTx();
+      item.share = share;
+      if (status === 'rembourse' && !linked && $('#shTx', sh).checked && sharePart(item) > 0) {
+        const tx = { id: uid(), date: todayISO(), amount: sharePart(item), categoryId: 'remboursements', label: 'Remboursement de ' + trip.companion + ' (' + item.label + ')', note: trip.name, source: 'manual' };
+        S.transactions.push(tx); share.txId = tx.id;
+      }
+      syncShareTx(item);
+      await save(); closeSheet(); render(); toast('Enregistré ✓');
+    };
+    if ($('[data-a=reset]', sh)) $('[data-a=reset]', sh).onclick = async () => { dropTx(); delete item.share; await save(); closeSheet(); render(); };
+  });
+}
 function itemSheet(trip, item, presetStatus) {
   const ed = !!item;
   let status = item ? itemStatus(item) : presetStatus || 'prevu';
@@ -1061,6 +1163,7 @@ function itemSheet(trip, item, presetStatus) {
         const tx = { id: uid(), date: todayISO(), amount: data.amount, categoryId: 'voyages', label, note: '', source: 'manual', tripId: trip.id };
         S.transactions.push(tx); item.txId = tx.id; added = true;
       }
+      syncShareTx(item);
       await save(); closeSheet(); render(); toast(added ? 'Enregistré et ajouté à tes dépenses ✓' : 'Enregistré');
     };
     if (ed) $('[data-a=del]', sh).onclick = () => {
