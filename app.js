@@ -1,7 +1,7 @@
 'use strict';
 /* Mon Budget — appli de suivi de budget, 100 % locale (IndexedDB). */
 
-const APP_VERSION = '1.8.0';
+const APP_VERSION = '1.8.1';
 const DATA_VERSION = 1;
 
 /* ============================== Utilitaires ============================== */
@@ -1045,16 +1045,18 @@ const SHARE_STATUS = {
 };
 const shareStatus = (i) => (i.share && SHARE_STATUS[i.share.status] ? i.share.status : null);
 const sharePart = (i) => (i.share && i.share.amount != null ? Math.min(i.share.amount, i.amount) : round2(i.amount / 2));
+/* L'onglet ne montre que les postes déjà payés ; un tri fait avant le paiement est gardé et réapparaît ensuite. */
+const sharedItems = (trip) => (trip.items || []).filter((i) => itemStatus(i) === 'paye');
 const shareTx = (i) => (i.share && i.share.txId ? S.transactions.find((t) => t.id === i.share.txId) : null);
 function syncShareTx(item) { const tx = shareTx(item); if (tx) tx.amount = sharePart(item); }
 function tripShareStats(trip) {
-  const of = (k) => (trip.items || []).filter((i) => shareStatus(i) === k);
+  const of = (k) => sharedItems(trip).filter((i) => shareStatus(i) === k);
   const tot = (k) => round2(sum(of(k), sharePart));
   const back = tot('rembourse'), due = tot('attente');
-  return { back, due, gift: tot('offert'), todo: of(null), net: round2(tripStats(trip).planned - back - due) };
+  return { back, due, gift: tot('offert'), todo: of(null), net: round2(tripStats(trip).paid - back - due) };
 }
 function renderTripShare(trip, tabs) {
-  const who = esc(trip.companion); const st = tripShareStats(trip); const items = trip.items || [];
+  const who = esc(trip.companion); const st = tripShareStats(trip); const items = sharedItems(trip); const hidden = (trip.items || []).length - items.length;
   const row = (i) => {
     const k = shareStatus(i);
     return `<li class="row" data-share="${i.id}"><span class="emoji">${k ? SHARE_STATUS[k].icon : '❔'}</span><span class="main"><div class="t1">${esc(i.label)}</div><div class="t2">${k === 'perso' ? 'Rien à partager' : `sur ${eur(i.amount)}`}${shareTx(i) ? ' · 💳 en revenu' : ''}</div></span><span class="amt">${eur(k === 'perso' ? i.amount : sharePart(i))}</span></li>
@@ -1068,14 +1070,14 @@ function renderTripShare(trip, tabs) {
     <div class="card"><div class="muted small">${who} doit encore te rembourser</div>
       <div class="hero small" style="margin-top:6px">${eur(st.due)}</div>
       <div class="stats"><div class="stat"><div class="label">✅ Reçu</div><div class="value">${eur0(st.back)}</div></div><div class="stat"><div class="label">⏳ À venir</div><div class="value">${eur0(st.due)}</div></div><div class="stat"><div class="label">🎁 Tu offres</div><div class="value">${eur0(st.gift)}</div></div></div>
-      <p class="small muted" style="margin:10px 0 0">Le voyage te coûte <b>${eur0(st.net)}</b> une fois tout remboursé${st.todo.length ? `, avant de trier les ${st.todo.length} poste${st.todo.length > 1 ? 's' : ''} restant${st.todo.length > 1 ? 's' : ''}` : ''}.</p></div>
-    ${items.length ? '' : '<div class="card"><p class="muted" style="margin:0">Ajoute d’abord des postes dans l’onglet Budget.</p></div>'}
+      <p class="small muted" style="margin:10px 0 0">Sur les ${eur0(tripStats(trip).paid)} déjà payés, il te restera <b>${eur0(st.net)}</b> à ta charge une fois tout remboursé${st.todo.length ? `, avant de trier les ${st.todo.length} poste${st.todo.length > 1 ? 's' : ''} restant${st.todo.length > 1 ? 's' : ''}` : ''}.</p></div>
+    ${items.length ? '' : '<div class="card"><p class="muted" style="margin:0">Rien de payé pour l’instant. Les postes apparaissent ici dès qu’ils passent en « Payé » dans l’onglet Budget.</p></div>'}
     ${block('attente', `⏳ ${who} va te rembourser`)}
     ${block('rembourse', `✅ ${who} t’a remboursé`)}
     ${block('offert', '🎁 Tu offres')}
     ${block(null, '❔ À trier')}
     ${block('perso', '👤 Pour toi seul')}
-    <p class="muted small">Les montants sont la part de ${who} : la moitié du poste par défaut. Touche un poste pour changer sa part ou son état.</p>`;
+    <p class="muted small">Les montants sont la part de ${who} : la moitié du poste par défaut. Touche un poste pour changer sa part ou son état.${hidden && items.length ? ` ${hidden} poste${hidden > 1 ? 's' : ''} pas encore payé${hidden > 1 ? 's' : ''} : ${hidden > 1 ? 'ils apparaîtront' : 'il apparaîtra'} ici une fois en « Payé ».` : ''}</p>`;
   $$('[data-share]').forEach((el) => (el.onclick = () => shareSheet(trip, items.find((i) => i.id === el.dataset.share))));
   $$('[data-quick]').forEach((el) => (el.onclick = async () => {
     const i = items.find((x) => x.id === el.dataset.id);
