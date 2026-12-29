@@ -6,7 +6,7 @@ Appli web installable (PWA) pour suivre ses dépenses, revenus, voyages, placeme
 - **Hors ligne** grâce au service worker.
 - **Import CSV** de relevés bancaires (format Société Générale et formats proches), avec détection des doublons et catégorisation automatique qui apprend de tes corrections.
 - **Récap mensuel** par catégorie, tableau sur 12 mois, budgets par catégorie.
-- **Voyages** : budget par poste et paiements rattachés.
+- **Voyages** : budget par poste et paiements rattachés ; à deux, onglet de suivi des parts remboursées, à venir ou offertes.
 - **Séjours** : gagné et dépensé pendant une période à l'étranger, avec un compteur mensuel (budget, charges fixes, reste).
 - **Patrimoine** : valeurs de fin de mois par placement.
 - **Analyses & conseils** calculés sur l'appareil, export JSON pour une analyse plus poussée.

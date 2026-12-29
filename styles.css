@@ -136,6 +136,10 @@ main { max-width: 680px; margin: 0 auto; padding: 4px 16px 24px; outline: none; 
 .row { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--border); cursor: pointer; }
 .row:last-child { border-bottom: 0; }
 .row.wrap .t2 { white-space: normal; }
+.share-quick { display: flex; gap: 6px; padding: 0 0 12px; border-bottom: 1px solid var(--border); }
+.share-quick:last-child { border-bottom: 0; }
+.share-quick .btn { flex: 1; padding: 9px 4px; font-size: 13px; white-space: nowrap; }
+.row:has(+ .share-quick) { border-bottom: 0; }
 .row .emoji { width: 38px; height: 38px; border-radius: 12px; background: var(--surface-2); display: grid; place-items: center; font-size: 19px; flex: 0 0 auto; }
 .row .main { flex: 1; min-width: 0; }
 .row .t1 { font-weight: 550; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
