@@ -254,6 +254,12 @@ input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--accent);
 .toast { position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(96px + env(safe-area-inset-bottom)); z-index: 70; background: var(--text); color: var(--surface); padding: 10px 16px; border-radius: 12px; font-size: 14px; font-weight: 550; max-width: 90vw; text-align: center; }
 
 .kv { display: flex; justify-content: space-between; padding: 6px 0; font-size: 15px; }
+.bal { margin-top: 10px; padding: 8px 12px; background: var(--surface-2); border-radius: 12px; }
+.bal .kv { padding: 0 0 2px; }
+.bal .sub { display: flex; justify-content: space-between; gap: 8px; font-size: 13px; color: var(--text-2); padding: 1px 0; }
+.kv.small { gap: 10px; font-size: 13px; }
+.kv.small .num, .bal .num { white-space: nowrap; }
+.bal .todo { color: var(--text); font-weight: 600; }
 .kv + .kv { border-top: 1px solid var(--border); }
 
 .budget-row { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--border); }

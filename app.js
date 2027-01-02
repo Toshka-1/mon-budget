@@ -1,7 +1,7 @@
 'use strict';
 /* Mon Budget — appli de suivi de budget, 100 % locale (IndexedDB). */
 
-const APP_VERSION = '1.8.1';
+const APP_VERSION = '1.9.0';
 const DATA_VERSION = 1;
 
 /* ============================== Utilitaires ============================== */
@@ -220,6 +220,20 @@ function applyRecurring() {
     }
   }
   return added;
+}
+
+/** Opérations fixes du mois en cours dont le jour n'est pas encore arrivé (pas encore dans S.transactions). */
+function pendingRecurring(mk) {
+  if (mk !== curMonth()) return [];
+  return S.recurring.filter((r) => r.active && (r.lastApplied || '') < mk && (r.startMonth || mk) <= mk)
+    .map((r) => ({ date: mk + '-' + pad(Math.min(r.day || 1, daysInMonth(mk))), amount: r.amount, categoryId: r.categoryId, label: r.label, pending: true }));
+}
+const isFixedTx = (t) => !!t.recurringId || t.source === 'recurring' || !!t.pending;
+/** Mois complet : ce qui est passé (now) + le fixe encore à venir (pend) = prévu (all). */
+function monthForecast(mk) {
+  const txs = txOfMonth(mk); const pending = pendingRecurring(mk); const all = [...txs, ...pending];
+  const fixedList = all.filter(isFixedTx).sort((a, b) => a.date.localeCompare(b.date));
+  return { now: totals(txs), pend: totals(pending), all: totals(all), fixed: totals(fixedList), other: totals(all.filter((t) => !isFixedTx(t))), fixedList };
 }
 
 /* ============================== Catégorisation automatique ============================== */
@@ -554,10 +568,12 @@ function computeInsights() {
   const ct = totals(txOfMonth(cm));
   if (ct.exp > 0 && dayFrac < 1) {
     const fixedIds = ['pret', 'charges', 'frais', 'voyages'];
-    const fixed = sum(txOfMonth(cm).filter((t) => fixedIds.includes(t.categoryId)), (t) => t.amount);
-    const variable = ct.exp - fixed;
+    const passed = sum(txOfMonth(cm).filter((t) => txType(t) === 'expense' && (isFixedTx(t) || fixedIds.includes(t.categoryId))), (t) => t.amount);
+    const pend = totals(pendingRecurring(cm));
+    const fixed = passed + pend.exp;
+    const variable = ct.exp - passed;
     const proj = fixed + variable / dayFrac;
-    out.push({ ic: '🔮', title: `Projection fin ${MONTHS[+cm.slice(5) - 1]} : ${eur0(proj)} de dépenses`, text: `Au rythme actuel, ton solde du mois serait d'environ ${signed(ct.inc - proj, true)}.`, score: 30 });
+    out.push({ ic: '🔮', title: `Projection fin ${MONTHS[+cm.slice(5) - 1]} : ${eur0(proj)} de dépenses`, text: `Au rythme actuel, ton solde du mois serait d'environ ${signed(ct.inc + pend.inc - proj, true)}.`, score: 30 });
   }
 
   return out.sort((a, b) => (b.score || 0) - (a.score || 0));
@@ -744,16 +760,33 @@ function openTxSheet(tx, preset = {}) {
 /* ============================== Vues ============================== */
 const ROUTES = {};
 
+/* Solde du mois en cours : tout le fixe compte dès le 1er, avec le détail fixe / autre et ce qui reste à passer */
+function monthBalanceHTML(mk) {
+  const f = monthForecast(mk); const a = f.all; const day = new Date().getDate();
+  const line = (name, k, sign) => `<div class="bal"><div class="kv"><b>${name}</b><b class="num">${a[k] ? sign : ''}${eur(a[k])}</b></div>
+    <div class="sub"><span>Fixes</span><span class="num">${eur(f.fixed[k])}${f.pend[k] ? ` <span class="todo">dont ${eur(f.pend[k])} à venir</span>` : ''}</span></div>
+    <div class="sub"><span>Autres</span><span class="num">${eur(f.other[k])}</span></div></div>`;
+  const row = (t) => { const ty = txType(t); return `<div class="kv small"><span>${t.pending ? '⏳' : '✅'} ${esc(t.label || cat(t.categoryId).name)} <span class="muted">${t.pending ? 'prévu le' : 'le'} ${+t.date.slice(8)}${ty === 'transfer' ? ' · épargne' : ''}</span></span><span class="num ${ty === 'income' ? 'pos' : ''}">${ty === 'income' ? '+' : ty === 'expense' ? '−' : ''}${eur(t.amount)}</span></div>`; };
+  const hasPend = f.fixedList.some((t) => t.pending);
+  return `<div class="muted small">${hasPend ? 'Solde du mois, opérations fixes à venir comprises' : 'Solde du mois'}</div>
+    <div class="hero ${a.net >= 0 ? 'pos' : 'neg'}">${signed(a.net)}</div>
+    <div class="progress ${a.exp > a.inc ? 'over' : ''}"><span style="width:${a.inc > 0 ? Math.min(100, (a.exp / a.inc) * 100) : 0}%"></span></div>
+    <div class="muted small" style="margin-top:4px">${a.inc > 0 ? Math.round((a.exp / a.inc) * 100) + ' % de tes revenus dépensés' + (hasPend ? ' ou déjà engagés' : '') + ' · ' : ''}jour ${day}/${daysInMonth(mk)}</div>
+    ${line('Revenus', 'inc', '+')}${line('Dépenses', 'exp', '−')}
+    ${a.tr ? `<div class="bal"><div class="kv"><b>Épargné</b><b class="num">${eur(a.tr)}</b></div><div class="sub"><span>À part, pas compté dans le solde</span>${f.pend.tr ? `<span class="todo num">dont ${eur(f.pend.tr)} à venir</span>` : ''}</div></div>` : ''}
+    ${hasPend ? `<div class="muted small" style="margin-top:8px">Aujourd'hui, sans ce qui est à venir : <b class="num">${signed(f.now.net)}</b></div>` : ''}
+    ${f.fixedList.length ? `<details style="margin-top:10px"><summary class="small muted">Voir mes opérations fixes (${f.fixedList.length})</summary>${f.fixedList.map(row).join('')}<a class="small" href="#/recurring" style="display:inline-block;margin-top:6px">Modifier mes opérations fixes ›</a></details>` : '<a class="small" href="#/recurring" style="display:inline-block;margin-top:10px">Ajouter mes revenus et dépenses fixes ›</a>'}`;
+}
+
 ROUTES.home = () => {
   setTitle('Mon Budget');
-  const cm = curMonth(); const txs = txOfMonth(cm); const t = totals(txs);
+  const cm = curMonth(); const txs = txOfMonth(cm);
   if (!S.transactions.length && !S.snapshots.length) {
     view().innerHTML = `<div class="empty"><div class="big">👋</div><h2>Bienvenue !</h2><p>Commence par ajouter une dépense avec le bouton <b>+</b>, importer ton relevé bancaire, ou restaurer une sauvegarde.</p>
       <div class="btn-row" style="flex-direction:column"><button class="btn primary" id="pasteCode">📋 Coller mon code de données</button><a class="btn" href="#/import">Importer un relevé CSV</a><a class="btn" href="#/settings">Restaurer une sauvegarde</a></div></div>`;
     $('#pasteCode').onclick = pasteImport;
     return;
   }
-  const spentPct = t.inc > 0 ? Math.min(100, (t.exp / t.inc) * 100) : 0;
   const top = byCategory(txs, 'expense').slice(0, 5); const topMax = top.length ? top[0].v : 1;
   const wm = wealthMonths(); const wLast = wm.length ? wealthAt(wm[wm.length - 1]) : 0; const wPrev = wm.length > 1 ? wealthAt(wm[wm.length - 2]) : null;
   const ins = computeInsights().slice(0, 2);
@@ -772,15 +805,7 @@ ROUTES.home = () => {
     ${needBackup ? `<div class="banner"><span>💾</span><span style="flex:1">Tes données ne sont que sur ce téléphone. Fais une sauvegarde de temps en temps.</span><button class="btn small" id="bkp">Sauvegarder</button></div>` : ''}
     <div class="card">
       <h2><span>${monthLabel(cm)}</span><a href="#/recap">Détail ›</a></h2>
-      <div class="muted small">Solde du mois</div>
-      <div class="hero ${t.net >= 0 ? 'pos' : 'neg'}">${signed(t.net)}</div>
-      <div class="progress ${t.exp > t.inc ? 'over' : ''}"><span style="width:${spentPct}%"></span></div>
-      <div class="muted small" style="margin-top:4px">${t.inc > 0 ? Math.round((t.exp / t.inc) * 100) + ' % de tes revenus dépensés' : ''} · jour ${day}/${dim}</div>
-      <div class="stats">
-        <div class="stat"><div class="label">Revenus</div><div class="value">${eur0(t.inc)}</div></div>
-        <div class="stat"><div class="label">Dépenses</div><div class="value">${eur0(t.exp)}</div></div>
-        <div class="stat"><div class="label">Épargné</div><div class="value">${eur0(t.tr)}</div></div>
-      </div>
+      ${monthBalanceHTML(cm)}
     </div>
     ${periodHomeCard()}
     ${showReport ? `<div class="card"><h2><span>📅 Bilan de ${MONTHS[+lastM.slice(5) - 1]}</span><button class="btn small" id="reportOk">OK, vu</button></h2>${reportHTML(monthReport(lastM))}<a class="small" href="#/recap" id="reportMore" style="display:inline-block;margin-top:8px">Voir le détail ›</a></div>` : ''}
@@ -856,7 +881,7 @@ ROUTES.recap = () => {
   };
   view().innerHTML = `
     ${monthNav(mk)}
-    ${mk < curMonth() ? `<div class="card"><h2><span>📅 Bilan de ${MONTHS[+mk.slice(5) - 1]}</span></h2>${reportHTML(monthReport(mk))}</div>` : `<div class="card">
+    ${mk < curMonth() ? `<div class="card"><h2><span>📅 Bilan de ${MONTHS[+mk.slice(5) - 1]}</span></h2>${reportHTML(monthReport(mk))}</div>` : mk === curMonth() ? `<div class="card">${monthBalanceHTML(mk)}</div>` : `<div class="card">
       <div class="stats" style="margin-top:0">
         <div class="stat"><div class="label">Revenus</div><div class="value">${eur0(t.inc)}</div></div>
         <div class="stat"><div class="label">Dépenses</div><div class="value">${eur0(t.exp)}</div></div>
